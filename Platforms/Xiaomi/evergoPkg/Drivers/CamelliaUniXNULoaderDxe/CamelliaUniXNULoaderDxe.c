@@ -8,6 +8,8 @@
 #include <Library/DebugLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
+#include <Guid/EventGroup.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
@@ -437,6 +439,27 @@ CamelliaUniXNULoaderEntry (
 
   ExitDataSize = 0;
   ExitData = NULL;
+
+  //
+  // This loader starts UniXNU from DXE dispatch, before BDS runs
+  // PlatformBootManagerBeforeConsole (which is what normally signals End Of
+  // DXE). SecurityStubDxe defers any non-FV image load until End Of DXE and
+  // returns EFI_ACCESS_DENIED before that, so a boot entry loaded from a UFS
+  // FAT volume (the Linux EFI stub) was rejected. Signal End Of DXE here
+  // just as BDS would before the menu starts.
+  //
+  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
+  DEBUG ((DEBUG_ERROR, "CAMUNIXNU: EndOfDxe signaled before UniXNU\n"));
+
+  //
+  // UniXNU is interactive (menu / confirmation wait for keys) and disables
+  // the EFI watchdog itself. Stop the SEC-armed TOPRGU hardware watchdog here
+  // so a 31 s safety-net reset does not kill a healthy menu.
+  //
+  *(volatile UINT32 *)(UINTN)0x10007000ULL = 0x22000000U | 0x4U;
+  asm volatile ("dsb sy" ::: "memory");
+  DEBUG ((DEBUG_ERROR, "CAMUNIXNU: TOPRGU watchdog disarmed before UniXNU\n"));
+
   Status = gBS->StartImage (ApplicationHandle, &ExitDataSize, &ExitData);
   DEBUG ((DEBUG_ERROR, "CAMUNIXNU: StartImage returned %r\n", Status));
   return Status;

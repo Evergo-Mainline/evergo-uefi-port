@@ -7,12 +7,19 @@
 
 #include <Library/PcdLib.h>
 #include <Protocol/FirmwareVolume2.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Guid/GlobalVariable.h>
 #include <Library/DebugLib.h>
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/AcpiTableUpdateLib.h>
 #include <Library/DeviceBootManagerLib.h>
 #include <Library/PlatformBootManagerLib.h>
+#include <Library/UefiBootManagerLib.h>
+#include <Library/DevicePathLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
 #include <Library/SecureBootHandlerLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/MsBootOptionsLib.h>
@@ -46,8 +53,9 @@ PlatformBootManagerBeforeConsole ()
   // Dispatch Deferred Images
   EfiBootManagerDispatchDeferredImages ();
 
-  // Register Boot Options
-  MsBootOptionsLibRegisterDefaultBootOptions ();
+  // The boot menu lists only real payloads: "Evergo Linux" (\linux\Image on
+  // the UFS ESP) and "UniXNU" (UniXNUDxe, from the FV).  Do not register the
+  // default boot options from MsBootOptionsLibRegisterDefaultBootOptions().
 
   // Register Console Variables
   EfiBootManagerUpdateConsoleVariable (ConIn,  (EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath,  NULL);
@@ -96,6 +104,213 @@ PostGopSetup (OUT EFI_GRAPHICS_OUTPUT_PROTOCOL **GopProtocol)
   *GopProtocol = LocalGopProtocol;
 }
 
+//
+// "Evergo Linux" boot option.
+//
+// The Linux kernel (EFI stub) sits on the UFS ESP at \linux\Image.  There is
+// no loader in front of it, so publish it as a standard boot option
+// (Boot#### with the volume + file device path, BootOrder first) before the
+// UEFI boot menu starts.  The menu (BootManagerMenuApp) then lists
+// "Evergo Linux" and "UniXNU" (registered by UniXNUDxe).
+//
+#define EVERGO_OPTION_ATTRIBUTES  (EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+
+STATIC CONST CHAR16  mEvergoLinuxPath[] = L"\\linux\\Image";
+STATIC CONST CHAR16  mEvergoLinuxDesc[] = L"Evergo Linux";
+
+STATIC
+VOID *
+EvergoGetBootVar (
+  IN  CONST CHAR16  *Name,
+  OUT UINTN         *Size
+  )
+{
+  EFI_STATUS  Status;
+  VOID        *Buf;
+  UINTN       BufSize;
+
+  *Size   = 0;
+  BufSize = 0;
+  Status  = gRT->GetVariable ((CHAR16 *)Name, &gEfiGlobalVariableGuid, NULL, &BufSize, NULL);
+  if ((Status != EFI_BUFFER_TOO_SMALL) || (BufSize == 0)) {
+    return NULL;
+  }
+
+  Buf = AllocatePool (BufSize);
+  if (Buf == NULL) {
+    return NULL;
+  }
+
+  Status = gRT->GetVariable ((CHAR16 *)Name, &gEfiGlobalVariableGuid, NULL, &BufSize, Buf);
+  if (EFI_ERROR (Status)) {
+    FreePool (Buf);
+    return NULL;
+  }
+
+  *Size = BufSize;
+  return Buf;
+}
+
+STATIC
+BOOLEAN
+EvergoVolumeHasLinux (
+  IN EFI_HANDLE  Volume
+  )
+{
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+
+  if (EFI_ERROR (gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
+    return FALSE;
+  }
+
+  if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
+    return FALSE;
+  }
+
+  File = NULL;
+  if (EFI_ERROR (Root->Open (Root, &File, (CHAR16 *)mEvergoLinuxPath, EFI_FILE_MODE_READ, 0))) {
+    Root->Close (Root);
+    return FALSE;
+  }
+
+  File->Close (File);
+  Root->Close (Root);
+  return TRUE;
+}
+
+STATIC
+VOID
+EvergoRegisterLinuxBootOption (
+  VOID
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_HANDLE                *Handles;
+  UINTN                      HandleCount;
+  UINTN                      HandleIndex;
+  EFI_DEVICE_PATH_PROTOCOL  *Path;
+  UINT8                     *Option;
+  UINTN                      OptionSize;
+  UINTN                      PathSize;
+  UINT8                     *P;
+  UINT16                    *Order;
+  UINTN                      OrderSize;
+  UINT16                    *NewOrder;
+  UINTN                      OrderIndex;
+  UINTN                      Out;
+  UINT16                     Number;
+  UINT16                     Entry;
+  VOID                      *Existing;
+  UINTN                      ExistingSize;
+  BOOLEAN                    Found;
+  CHAR16                     Name[9];
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles))) {
+    return;
+  }
+
+  for (HandleIndex = 0; HandleIndex < HandleCount; HandleIndex++) {
+    if (!EvergoVolumeHasLinux (Handles[HandleIndex])) {
+      continue;
+    }
+
+    Path = FileDevicePath (Handles[HandleIndex], (CHAR16 *)mEvergoLinuxPath);
+    if (Path == NULL) {
+      break;
+    }
+
+    PathSize   = GetDevicePathSize (Path);
+    OptionSize = sizeof (UINT32) + sizeof (UINT16) + sizeof (mEvergoLinuxDesc) + PathSize;
+    Option     = AllocateZeroPool (OptionSize);
+    if (Option == NULL) {
+      FreePool (Path);
+      break;
+    }
+
+    P = Option;
+    WriteUnaligned32 ((UINT32 *)P, LOAD_OPTION_ACTIVE);
+    P += sizeof (UINT32);
+    WriteUnaligned16 ((UINT16 *)P, (UINT16)PathSize);
+    P += sizeof (UINT16);
+    CopyMem (P, mEvergoLinuxDesc, sizeof (mEvergoLinuxDesc));
+    P += sizeof (mEvergoLinuxDesc);
+    CopyMem (P, Path, PathSize);
+    FreePool (Path);
+
+    Order     = EvergoGetBootVar (EFI_BOOT_ORDER_VARIABLE_NAME, &OrderSize);
+    Found     = FALSE;
+    Number    = 0;
+
+    //
+    // Reuse an identical Boot#### when there is one.
+    //
+    if (Order != NULL) {
+      for (OrderIndex = 0; OrderIndex < OrderSize / sizeof (UINT16); OrderIndex++) {
+        UnicodeSPrint (Name, sizeof (Name), L"Boot%04x", Order[OrderIndex]);
+        Existing = EvergoGetBootVar (Name, &ExistingSize);
+        if (Existing == NULL) {
+          continue;
+        }
+
+        if ((ExistingSize == OptionSize) && (CompareMem (Existing, Option, OptionSize) == 0)) {
+          Found  = TRUE;
+          Number = Order[OrderIndex];
+          FreePool (Existing);
+          break;
+        }
+
+        FreePool (Existing);
+      }
+    }
+
+    if (!Found) {
+      for (Number = 0; Number < 0xFFFF; Number++) {
+        UnicodeSPrint (Name, sizeof (Name), L"Boot%04x", Number);
+        Existing = EvergoGetBootVar (Name, &ExistingSize);
+        if (Existing == NULL) {
+          break;
+        }
+
+        FreePool (Existing);
+      }
+
+      Status = gRT->SetVariable (Name, &gEfiGlobalVariableGuid, EVERGO_OPTION_ATTRIBUTES, OptionSize, Option);
+      DEBUG ((DEBUG_ERROR, "evergo: write %s (%u bytes): %r\n", Name, (UINT32)OptionSize, Status));
+    }
+
+    FreePool (Option);
+
+    //
+    // BootOrder = the Linux option first, the remaining entries unchanged.
+    //
+    NewOrder = AllocatePool (OrderSize + sizeof (UINT16));
+    if (NewOrder != NULL) {
+      NewOrder[0] = Number;
+      Out         = 1;
+      for (OrderIndex = 0; OrderIndex < OrderSize / sizeof (UINT16); OrderIndex++) {
+        Entry = Order[OrderIndex];
+        if (Entry != Number) {
+          NewOrder[Out++] = Entry;
+        }
+      }
+
+      Status = gRT->SetVariable (EFI_BOOT_ORDER_VARIABLE_NAME, &gEfiGlobalVariableGuid, EVERGO_OPTION_ATTRIBUTES, Out * sizeof (UINT16), NewOrder);
+      DEBUG ((DEBUG_ERROR, "evergo: Boot%04x first in BootOrder: %r\n", Number, Status));
+      FreePool (NewOrder);
+    }
+
+    if (Order != NULL) {
+      FreePool (Order);
+    }
+
+    break;
+  }
+
+  FreePool (Handles);
+}
+
 VOID
 EFIAPI
 PlatformBootManagerAfterConsole ()
@@ -127,81 +342,28 @@ PlatformBootManagerAfterConsole ()
   // Execute Secondary After Console
   DeviceBootManagerAfterConsole ();
 
-#ifdef EVERGO_SEC_BEACONS
   //
-  // evergo hot-jump: if a valid "XNUP" container was placed in the reserved
-  // payload window (XnuLoader.h), hand over to the XNU loader now. Inert when
-  // nothing was placed, so the normal BDS path is unchanged. Bit 63 of beacon
-  // slot 17 records durably that the loader ran, because the 0xAE/0xAF steps
-  // are overwritten by the following BDS beacons.
+  // Connect storage so the UFS ESP (\linux\Image) is mounted, then publish
+  // it as the "Evergo Linux" boot option (BootOrder first) before the UEFI
+  // boot menu starts.
   //
-  //
-  // Always enter the loader hook: it reports "no container" with its own
-  // beacon (0xAD) instead of staying silent, which is what made a missing
-  // payload indistinguishable from a crash inside BDS.
-  //
-  //
-  // evergo 2026-11-09: try the UniXNU boot manager FIRST. If the UniXNU app
-  // is present in the firmware volume it runs as a boot manager (menu) and
-  // only returns when the user exits; the legacy XNU payload hook runs after
-  // UniXNU declines.
-  //
-  {
-    EFI_STATUS                       UStatus;
-    EFI_HANDLE                      *FvHandles;
-    UINTN                            FvCount, FvIndex;
-    STATIC EFI_GUID  mUniXNUFileGuid = {
-      0x9B665204, 0xA133, 0x47A2, { 0x93, 0x96, 0x9E, 0x2B, 0x37, 0x0A, 0x4E, 0x25 }
-    };
-    STATIC EFI_GUID  mFv2Guid = EFI_FIRMWARE_VOLUME2_PROTOCOL_GUID;
+  EfiBootManagerConnectAll ();
+  EvergoRegisterLinuxBootOption ();
 
-    if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &mFv2Guid, NULL, &FvCount, &FvHandles))) {
-      for (FvIndex = 0; FvIndex < FvCount; FvIndex++) {
-        EFI_FIRMWARE_VOLUME2_PROTOCOL  *Fv;
-        EFI_FV_FILETYPE                FileType;
-        EFI_FV_FILE_ATTRIBUTES         Attrib;
-        UINTN                          Size;
-        VOID                          *Buffer;
-
-        if (EFI_ERROR (gBS->HandleProtocol (FvHandles[FvIndex], &mFv2Guid, (VOID **)&Fv))) {
-          continue;
-        }
-        Buffer = NULL;
-        Size   = 0;
-        if (EFI_ERROR (Fv->ReadFile (
-                          Fv, &mUniXNUFileGuid, NULL, &Size,
-                          &FileType, &Attrib, NULL)))
-        {
-          continue;
-        }
-        Buffer = AllocatePool (Size);
-        if ((Buffer == NULL) ||
-            EFI_ERROR (Fv->ReadFile (
-                          Fv, &mUniXNUFileGuid, Buffer, &Size,
-                          &FileType, &Attrib, NULL)))
-        {
-          if (Buffer != NULL) FreePool (Buffer);
-          continue;
-        }
-        {
-          EFI_HANDLE  Ui;
-          if (!EFI_ERROR (gBS->LoadImage (
-                             FALSE, gImageHandle, NULL, Buffer, Size, &Ui)))
-          {
-            UStatus = gBS->StartImage (Ui, NULL, NULL);
-            DEBUG ((DEBUG_ERROR, "UniXNU menu returned %r\n", UStatus));
-          }
-        }
-        FreePool (Buffer);
-        break;
-      }
-      FreePool (FvHandles);
-    }
-  }
-
-  XnuLoaderMain ();
-  ((volatile UINT64 *)(UINTN)0x4811FC00ULL)[17] |= (1ULL << 63);
-#endif
+  //
+  // Show the standard UEFI Boot Manager menu (BootManagerMenuApp) instead of
+  // launching UniXNU directly.  The menu lists the Boot#### entries, i.e.
+  // "Evergo Linux" (from the UFS ESP) and "UniXNU" (UniXNUDxe, from the FV);
+  // selecting one runs EfiBootManagerBoot() and returns to the menu when the
+  // payload comes back ("Return to firmware" in UniXNU).  Keys: Volume
+  // Up/Down = move, short Power = Enter, long Power = ESC.
+  //
+  // The SEC-armed TOPRGU watchdog (31 s) is only kicked by the DXE/BDS step
+  // code, so stop it before the menu can idle; CoreExitBootServices re-arms
+  // a fresh 31 s window for the kernel handoff.
+  //
+  *(volatile UINT32 *)(UINTN)0x10007000ULL = 0x22000000U | 0x4U;
+  asm volatile ("dsb sy" ::: "memory");
 }
 
 VOID

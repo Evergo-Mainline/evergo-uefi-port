@@ -37,6 +37,7 @@
   MsBootOptionsLib
   BootGraphicsLib
   DevicePathLib
+  UefiBootManagerLib
   PrintLib
 
 [Pcd]
@@ -44,6 +45,7 @@
 
 [Guids]
   gEfiEndOfDxeEventGroupGuid
+  gEfiGlobalVariableGuid
 
 [Protocols]
   gEfiFirmwareVolume2ProtocolGuid
@@ -52,3 +54,4 @@
   gEfiSimpleTextInputExProtocolGuid
   gEfiBlockIoProtocolGuid
   gEfiPartitionInfoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid

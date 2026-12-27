@@ -20,6 +20,10 @@
   MemoryAllocationLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid                    ## CONSUMES ## Event
 
 [Protocols]
   gEfiBlockIoProtocolGuid                       ## CONSUMES
