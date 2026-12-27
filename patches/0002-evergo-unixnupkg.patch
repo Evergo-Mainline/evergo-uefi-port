@@ -1,0 +1,189 @@
+# target: .
+# UniXNU: poll gST->ConIn and every physical SimpleTextIn device directly in
+# the menu, so a missing ConSplitter link cannot hide keypad keys.
+# Applies to the UniXNUPkg copy installed by scripts/fetch-deps.sh.
+--- a/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -24,37 +24,91 @@
+ // Physical input = a SimpleTextIn instance that sits on a device path; the
+ // ConSplitter's virtual handle has none.
+ //
++typedef struct {
++  EFI_SIMPLE_TEXT_INPUT_PROTOCOL  **Devices;
++  UINTN                             Count;
++} INPUT_DEVICE_LIST;
++
++STATIC
++VOID
++CollectInputDevices (
++  OUT INPUT_DEVICE_LIST  *List
++  )
++{
++  EFI_STATUS                      Status;
++  EFI_HANDLE                     *Handles;
++  UINTN                           HandleCount;
++  UINTN                           Index;
++  VOID                           *Path;
++  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *TextIn;
++
++  ZeroMem (List, sizeof (*List));
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &HandleCount, &Handles);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  List->Devices = AllocatePool (HandleCount * sizeof (EFI_SIMPLE_TEXT_INPUT_PROTOCOL *));
++  if (List->Devices == NULL) {
++    FreePool (Handles);
++    return;
++  }
++
++  for (Index = 0; Index < HandleCount; Index++) {
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
++      continue;
++    }
++    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleTextInProtocolGuid, (VOID **)&TextIn))) {
++      continue;
++    }
++    List->Devices[List->Count++] = TextIn;
++  }
++
++  FreePool (Handles);
++}
++
+ STATIC
+ UINTN
+ CountInputDevices (
+   VOID
+   )
+ {
+-  EFI_STATUS  Status;
+-  EFI_HANDLE  *Handles;
+-  UINTN       Count;
+-  UINTN       Index;
+-  UINTN       Physical;
+-  VOID        *Path;
++  INPUT_DEVICE_LIST  List;
++  UINTN              Count;
+ 
+-  if (gST->ConIn == NULL) {
+-    return 0;
++  CollectInputDevices (&List);
++  Count = List.Count;
++  if (List.Devices != NULL) {
++    FreePool (List.Devices);
+   }
++  return Count;
++}
+ 
+-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);
+-  if (EFI_ERROR (Status)) {
+-    return 0;
++//
++// Poll gST->ConIn and every physical SimpleTextIn device directly so a
++// missing ConSplitter link cannot hide keys.
++//
++STATIC
++BOOLEAN
++PollAnyKey (
++  IN  INPUT_DEVICE_LIST  *List,
++  OUT EFI_INPUT_KEY      *Key
++  )
++{
++  UINTN  Index;
++
++  if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, Key))) {
++    return TRUE;
+   }
+ 
+-  Physical = 0;
+-  for (Index = 0; Index < Count; Index++) {
+-    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
+-      Physical++;
++  for (Index = 0; Index < List->Count; Index++) {
++    if (!EFI_ERROR (List->Devices[Index]->ReadKeyStroke (List->Devices[Index], Key))) {
++      return TRUE;
+     }
+   }
+ 
+-  FreePool (Handles);
+-  return Physical;
++  return FALSE;
+ }
+ 
+ STATIC
+@@ -104,12 +158,15 @@
+   INTN           RemainingMs;
+   UINTN          RotateMs;
+   UINTN          RotateAccum;
+-  INTN           LastShownSecond;
+-  UINTN          Count;
++  INTN               LastShownSecond;
++  UINTN              Count;
++  INPUT_DEVICE_LIST  Inputs;
++  BOOLEAN            GotKey;
+ 
++  CollectInputDevices (&Inputs);
+   Count    = Config->EntryCount;
+   Selected = Config->DefaultIndex;
+-  HasInput = (CountInputDevices () > 0);
++  HasInput = (Inputs.Count > 0);
+ 
+   if (!Countdown) {
+     RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
+@@ -151,11 +208,17 @@
+ 
+   if (RemainingMs == 0) {
+     UniXNULog ("menu: timeout 0, booting default");
++    if (Inputs.Devices != NULL) {
++      FreePool (Inputs.Devices);
++    }
+     return Config->DefaultIndex;
+   }
+ 
+   Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
+   if (EFI_ERROR (Status)) {
++    if (Inputs.Devices != NULL) {
++      FreePool (Inputs.Devices);
++    }
+     return Config->DefaultIndex;
+   }
+ 
+@@ -184,6 +247,8 @@
+     }
+ 
+     Previous = Selected;
++    GotKey   = FALSE;
++
+     if (Signaled == 0) {
+       if (RemainingMs > 0) {
+         RemainingMs -= TICK_MS;
+@@ -201,11 +266,13 @@
+           Selected    = (Selected + 1) % Count;
+         }
+       }
+-    } else {
+-      if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-        continue;
+-      }
++    }
++
++    if (PollAnyKey (&Inputs, &Key)) {
++      GotKey = TRUE;
++    }
+ 
++    if (GotKey) {
+       if (!UserActive) {
+         //
+         // The first key takes over: no more countdown or rotation, and the
+@@ -244,6 +311,9 @@
+ 
+   gBS->SetTimer (Timer, TimerCancel, 0);
+   gBS->CloseEvent (Timer);
++  if (Inputs.Devices != NULL) {
++    FreePool (Inputs.Devices);
++  }
+   return Selected;
+ }
+ 

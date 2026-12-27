@@ -111,7 +111,25 @@ for sub in $(git -C "$BASE/Mu_Basecore" config -f .gitmodules --get-regexp '^sub
 done
 
 # ---------------------------------------------------------------------------
-# 3. Apply the evergo patches to the upstream tree
+# 3. UniXNU boot manager package
+# ---------------------------------------------------------------------------
+# Installed before the patches so that patches under UniXNUPkg/ apply to it.
+UNIXNU="$WORKDIR/unixnu"
+UNIXNU_REV=$(lock_value unixnu 3)
+UNIXNU_URL=$(lock_value unixnu 2)
+if [ ! -d "$UNIXNU/.git" ]; then
+  say "cloning UniXNU"
+  git clone --filter=blob:none "$UNIXNU_URL" "$UNIXNU"
+fi
+git -C "$UNIXNU" fetch --quiet origin "$UNIXNU_REV"
+git -C "$UNIXNU" checkout --quiet "$UNIXNU_REV"
+
+say "installing UniXNUPkg into the UEFI tree"
+rm -rf "$BASE/UniXNUPkg"
+cp -R "$UNIXNU/package/UniXNUPkg" "$BASE/UniXNUPkg"
+
+# ---------------------------------------------------------------------------
+# 4. Apply the evergo patches to the upstream tree
 # ---------------------------------------------------------------------------
 # Each patch states where it applies in its header line, because upstream
 # paths differ per component:
@@ -142,7 +160,7 @@ for p in "$ROOT"/patches/*.patch; do
 done
 
 # ---------------------------------------------------------------------------
-# 4. Overlay the evergo platform package and driver sources
+# 5. Overlay the evergo platform package and driver sources
 # ---------------------------------------------------------------------------
 say "installing evergo platform package"
 mkdir -p "$BASE/Platforms/Xiaomi"
@@ -154,23 +172,6 @@ say "installing evergo-modified driver sources"
   mkdir -p "$BASE/$(dirname "$rel")"
   cp "$ROOT/$rel" "$BASE/$rel"
 done
-
-# ---------------------------------------------------------------------------
-# 5. UniXNU boot manager package
-# ---------------------------------------------------------------------------
-UNIXNU="$WORKDIR/unixnu"
-UNIXNU_REV=$(lock_value unixnu 3)
-UNIXNU_URL=$(lock_value unixnu 2)
-if [ ! -d "$UNIXNU/.git" ]; then
-  say "cloning UniXNU"
-  git clone --filter=blob:none "$UNIXNU_URL" "$UNIXNU"
-fi
-git -C "$UNIXNU" fetch --quiet origin "$UNIXNU_REV"
-git -C "$UNIXNU" checkout --quiet "$UNIXNU_REV"
-
-say "installing UniXNUPkg into the UEFI tree"
-rm -rf "$BASE/UniXNUPkg"
-cp -R "$UNIXNU/package/UniXNUPkg" "$BASE/UniXNUPkg"
 
 say "done"
 cat <<EOF
