@@ -23,6 +23,9 @@
   UefiBootServicesTableLib
   UefiDriverEntryPoint
 
+[Guids]
+  gFdtTableGuid                                 ## SOMETIMES_PRODUCES
+
 [Protocols]
   gEfiBlockIoProtocolGuid                       ## PRODUCES
   gEfiDevicePathProtocolGuid                    ## PRODUCES

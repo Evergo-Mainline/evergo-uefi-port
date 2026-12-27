@@ -87,7 +87,6 @@ FrameBufferGopBlt (
   TRC (0x0B0, TRC_ENTER, 0, (UINT64)BltOperation, ((UINT64)Width << 32) | Height, 0, 0);
   Status = FrameBufferBlt (FrameBufferConfiguration, BltBuffer, BltOperation, SourceX, SourceY, DestinationX, DestinationY, Width, Height, Delta);
   TRC (0x0B0, TRC_EXIT, Status, 0, 0, 0, 0);
-
   if (!EFI_ERROR (Status) && (FrameBufferPageMap != NULL) &&
       (FrameBufferShadow != NULL) &&
       ((BltOperation == EfiBltVideoFill) ||
@@ -111,6 +110,24 @@ FrameBufferGopBlt (
                    );
       DestinationOffset =
         (DestinationY + Row) * FrameBufferPitch + DestinationX * BytesPerPixel;
+      //
+      // evergo's LK leaves the OVL layer running as eBGRA8888 with pixel
+      // alpha blending enabled.  UEFI GOP consumers (BMP translation, console
+      // text, BootGraphics background fill, UniXNU UI) leave the 4th byte
+      // zero or uninitialized, which renders those pixels transparent and
+      // lets the stale LK layer show through.  Force every blitted pixel
+      // opaque (alpha = 0xFF).
+      //
+      {
+        UINT32  *Pixel;
+        UINTN   PixelCount;
+
+        Pixel      = (UINT32 *)((UINT8 *)FrameBufferShadow + DestinationOffset);
+        PixelCount = RowBytes / BytesPerPixel;
+        while (PixelCount-- != 0) {
+          *Pixel++ |= 0xFF000000U;
+        }
+      }
       if (FrameBufferDirectBase != 0) {
         CopyMem (
           (UINT8 *)(UINTN)FrameBufferDirectBase + DestinationOffset,
@@ -135,10 +152,12 @@ FrameBufferGopBlt (
       DirectLength =
         (RowsCopied - 1) * FrameBufferPitch + LastRowBytes;
       if (FrameBufferDirectBase != 0) {
-        WriteBackDataCacheRange (
-          (VOID *)(UINTN)(FrameBufferDirectBase + DirectOffset),
-          DirectLength
-          );
+        //
+        // The direct framebuffer span is mapped EFI_MEMORY_WT in
+        // SimpleFbInitialize, so the stores are already visible to the
+        // scanout; cache maintenance over large WT scanout ranges is slow
+        // and can fault on this SoC.
+        //
       } else {
         FbPageMapFlush (FrameBufferPageMap, DirectOffset, DirectLength);
       }
@@ -147,7 +166,6 @@ FrameBufferGopBlt (
 
   // Restore TPL Level
   gBS->RestoreTPL (Tpl);
-
   return Status;
 }
 
@@ -413,7 +431,18 @@ RegisterFrameBuffer (
     FrameBufferShadow = NULL;
     return Status;
   }
-  ZeroMem (FrameBufferShadow, FrameBufferSize);
+  //
+  // Start from opaque black so pixels never blitted yet do not fall through
+  // to whatever LK left in the other OVL layer.
+  //
+  {
+    UINT32  *Pixel = (UINT32 *)FrameBufferShadow;
+    UINTN   Count  = FrameBufferSize / sizeof (UINT32);
+
+    while (Count-- != 0) {
+      *Pixel++ = 0xFF000000U;
+    }
+  }
   DisplayBase = (EFI_PHYSICAL_ADDRESS)(UINTN)FrameBufferShadow;
 
   // Allocate Memory

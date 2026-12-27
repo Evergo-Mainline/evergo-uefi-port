@@ -6,7 +6,7 @@
 #include <Protocol/MtkPmicWrapper.h>
 #include <Protocol/MtkPmic.h>
 
-#define MT6358_TOPSTATUS 0x28
+#define MT6359_TOPSTATUS 0x2a
 #define MT6358_PWRKEY_MASK BIT1
 #define MT6358_HOMEKEY_MASK BIT3
 
@@ -583,8 +583,8 @@ PowerButtonPressed (
 {
   UINT16 Value;
 
-  // Read status of the power button from TopStatus register
-  mPmicWrapper->Read (MT6358_TOPSTATUS, &Value);
+  // Read status of the power button from MT6359 TopStatus register
+  mPmicWrapper->Read (MT6359_TOPSTATUS, &Value);
   Value &= MT6358_PWRKEY_MASK;
 
   *Pressed = (Value == 0) ? TRUE : FALSE;
@@ -596,8 +596,8 @@ HomeButtonPressed (
 {
   UINT16 Value;
 
-  // Read status of the home button from TopStatus register
-  mPmicWrapper->Read (MT6358_TOPSTATUS, &Value);
+  // Read status of the home button from MT6359 TopStatus register
+  mPmicWrapper->Read (MT6359_TOPSTATUS, &Value);
   Value &= MT6358_HOMEKEY_MASK;
 
   *Pressed = (Value == 0) ? TRUE : FALSE;

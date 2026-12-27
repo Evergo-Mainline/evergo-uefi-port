@@ -41,6 +41,13 @@
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000
 
   #
+  # Keep DebugLib asserts disabled: a failed ASSERT goes through
+  # DebugAssert -> SerialPortWrite and the dead loop, which hangs silently
+  # because DEBUG output is already disabled.
+  #
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x00
+
+  #
   # DDR Memory
   #
   gArmTokenSpaceGuid.PcdSystemMemoryBase|0x40000000

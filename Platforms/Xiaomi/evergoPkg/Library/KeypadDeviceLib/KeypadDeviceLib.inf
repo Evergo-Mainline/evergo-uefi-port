@@ -19,6 +19,7 @@
   BaseMemoryLib
   UefiLib
   DebugLib
+  IoLib
 
 [Protocols]
   gMediaTekGpioProtocolGuid

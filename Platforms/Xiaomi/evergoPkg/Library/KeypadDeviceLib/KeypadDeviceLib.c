@@ -4,9 +4,26 @@
 #include <Library/BitmapLib.h>
 #include <Library/KeypadDeviceLib.h>
 #include <Library/DebugLib.h>
+#include <Library/IoLib.h>
 
 #include <Protocol/MtkGpio.h>
 #include <Protocol/MtkPmic.h>
+
+//
+// evergo (MT6833) keys:
+//   - Power and Volume Up are MT6359 PMIC keys (PWRKEY / HOMEKEY in TOPSTATUS)
+//   - Volume Down is wired to the SoC keypad matrix at 0x10010000,
+//     row 0 column 1 -> KPD_MEM bit 1 (active low), per the mainline DT.
+//
+#define EVERGO_KPD_BASE          0x10010000ULL
+#define EVERGO_KPD_MEM           0x0004U
+#define EVERGO_KPD_DEBOUNCE      0x0018U
+#define EVERGO_KPD_SEL           0x0020U
+//
+// Mainline evergo DT's linux,keymap actually decodes to (row0,col0): the
+// volume-down press clears KPD_MEM0 bit 0 (idle 0xFFFF -> pressed 0xFDFE).
+//
+#define EVERGO_KPD_VOL_DOWN_BIT  0U
 
 MTK_GPIO_PROTOCOL *mGpioProtocol;
 MTK_PMIC_PROTOCOL *mPmicProtocol;
@@ -15,6 +32,7 @@ typedef enum {
   KEY_TYPE_UNKNOWN,
   KEY_TYPE_GPIO,
   KEY_TYPE_PMIC,
+  KEY_TYPE_KEYPAD,
 } KEY_TYPE;
 
 typedef struct {
@@ -220,32 +238,42 @@ KeypadDeviceConstructor ()
     KeypadInitializeKeyContextPrivate(KeyList[Index]);
   }
 
-  // Locate Gpio Protocol
-  Status = gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID *)&mGpioProtocol);
+  // Locate Gpio Protocol (optional; only needed if GPIO keys are configured)
+  Status = gBS->LocateProtocol (&gMediaTekGpioProtocolGuid, NULL, (VOID **)&mGpioProtocol);
   if (EFI_ERROR (Status)) {
+    mGpioProtocol = NULL;
     DEBUG ((EFI_D_ERROR, "Failed to Locate GPIO Protocol! Status = %r\n", Status));
-    return RETURN_NOT_FOUND;
   }
 
-  // Locate Pmic Protocol
-  Status = gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID *)&mPmicProtocol);
+  // Locate PMIC Protocol (optional; missing PMIC only disables PMIC keys)
+  Status = gBS->LocateProtocol (&gMediaTekPmicProtocolGuid, NULL, (VOID **)&mPmicProtocol);
   if (EFI_ERROR (Status)) {
+    mPmicProtocol = NULL;
     DEBUG ((EFI_D_ERROR, "Failed to Locate PMIC Protocol! Status = %r\n", Status));
-    return RETURN_NOT_FOUND;
+  }
+
+  // Configure the MT6833 SoC keypad matrix: 1 row x 2 columns, 32 ms debounce,
+  // matching mainline evergo DT (KPD_SEL row/col masks).
+  MmioWrite32 (EVERGO_KPD_BASE + EVERGO_KPD_DEBOUNCE, (32U << 5) & 0x3FFFU);
+  {
+    UINT32 Sel = MmioRead32 (EVERGO_KPD_BASE + EVERGO_KPD_SEL);
+    Sel &= ~((0x3FU << 4) | (0x3FU << 10));
+    Sel |= (0x10U) | (0xC00U);
+    MmioWrite32 (EVERGO_KPD_BASE + EVERGO_KPD_SEL, Sel);
   }
 
   // Configure keys
-  /// Volume Up Button
+  /// Volume Up Button (MT6359 PMIC HOME key)
   StaticContext       = KeypadKeyCodeToKeyContext (115);
   StaticContext->Type = KEY_TYPE_PMIC;
   StaticContext->Pin = 0;
 
-  /// Volume Down Button
+  /// Volume Down Button (MT6833 SoC keypad matrix, row 0 col 1)
   StaticContext       = KeypadKeyCodeToKeyContext (116);
-  StaticContext->Type = KEY_TYPE_GPIO;
-  StaticContext->Pin = 93;
+  StaticContext->Type = KEY_TYPE_KEYPAD;
+  StaticContext->Pin = EVERGO_KPD_VOL_DOWN_BIT;
 
-  /// Power Button
+  /// Power Button (MT6359 PMIC PWRKEY)
   StaticContext       = KeypadKeyCodeToKeyContext (117);
   StaticContext->Type = KEY_TYPE_PMIC;
   StaticContext->Pin = 1;
@@ -276,16 +304,15 @@ KeypadDeviceGetKeys (
   UINT64                  Delta)
 {
   EFI_STATUS Status    = EFI_SUCCESS;
-  BOOLEAN     IsPressed = FALSE;
-
-  if (mGpioProtocol == NULL || mPmicProtocol == NULL) {
-    return EFI_SUCCESS;
-  }
 
   for (UINTN Index = 0; Index < (sizeof(KeyList) / sizeof(KeyList[0])); Index++) {
     KEY_CONTEXT_PRIVATE *Context = KeyList[Index];
+    BOOLEAN             IsPressed = FALSE;
 
     if (Context->Type == KEY_TYPE_PMIC) {
+      if (mPmicProtocol == NULL) {
+        continue;
+      }
       if (Context->Pin == 0) {
         mPmicProtocol->HomeButtonPressed(&IsPressed);
       } else if (Context->Pin == 1) {
@@ -294,12 +321,24 @@ KeypadDeviceGetKeys (
         continue;
       }
     } else if (Context->Type == KEY_TYPE_GPIO) {
+      if (mGpioProtocol == NULL) {
+        continue;
+      }
       Status = mGpioProtocol->GetState (Context->Pin, &IsPressed);
       if (EFI_ERROR (Status)) {
-        return Status;
+        continue;
       }
 
       IsPressed = !IsPressed;
+    } else if (Context->Type == KEY_TYPE_KEYPAD) {
+      UINT32 Value = MmioRead32 (EVERGO_KPD_BASE + EVERGO_KPD_MEM);
+
+      if (Value == 0) {
+        // Unclocked/disconnected controller reads all zero; treat as released.
+        IsPressed = FALSE;
+      } else {
+        IsPressed = ((Value & (1U << Context->Pin)) == 0);
+      }
     } else {
       continue;
     }

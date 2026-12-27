@@ -52,19 +52,29 @@ WacsGetFsm ()
 }
 
 STATIC
-VOID
+BOOLEAN
 WacsWaitFor (
   IN WACS_FSM_STATE Fsm)
 {
-  // Wait until FSM reaches requested state
+  UINTN Count = 1000; // 1000 * 10us = 10ms
+
+  // Wait until FSM reaches requested state, with a bounded timeout so a
+  // misconfigured/busy wrapper can never hang boot or the keypad timer.
   while (WacsGetFsm () != Fsm)
   {
-    MicroSecondDelay (100);
+    if (Count-- == 0) {
+      if (WacsGetFsm () == WacsFsmWfVldClr) {
+        PmicWrapperWrite (PmicWrapperWacs2VldClr, 1);
+      }
+      return FALSE;
+    }
+    MicroSecondDelay (10);
   }
+  return TRUE;
 }
 
 STATIC
-VOID
+BOOLEAN
 WacsCommand (
   IN UINT32  Address,
   IN UINT32  Data,
@@ -73,7 +83,9 @@ WacsCommand (
   UINT32 WacsCommand;
 
   // Wait until FSM reaches idle state
-  WacsWaitFor (WacsFsmIdle);
+  if (!WacsWaitFor (WacsFsmIdle)) {
+    return FALSE;
+  }
 
   // Encode Address, data and write mode
   if (gPlatformInfo.ArbCapabilities) {
@@ -88,6 +100,7 @@ WacsCommand (
 
   // Write Command
   PmicWrapperWrite (PmicWrapperWacs2Cmd, WacsCommand);
+  return TRUE;
 }
 
 STATIC
@@ -99,8 +112,10 @@ PmicWrapperImplRead (
   UINT32 Result;
 
   // Send read transaction and wait until result become valid
-  WacsCommand (Address, 0, FALSE);
-  WacsWaitFor (WacsFsmWfVldClr);
+  if (!WacsCommand (Address, 0, FALSE) || !WacsWaitFor (WacsFsmWfVldClr)) {
+    *Value = 0xFFFF;
+    return;
+  }
 
   // Read data
   Result = PmicWrapperRead (gPlatformInfo.ArbCapabilities ? PmicWrapperSwinf2RData31 : PmicWrapperWacs2RData);
@@ -116,7 +131,7 @@ PmicWrapperImplWrite (
   OUT UINT16 Value)
 {
   // Send write transaction
-  WacsCommand (Address, Value, TRUE);
+  (VOID)WacsCommand (Address, Value, TRUE);
 }
 
 STATIC MTK_PMIC_WRAPPER_PROTOCOL mPmicWrapper = {
@@ -133,19 +148,20 @@ InitPmicWrapper (
   EFI_STATUS Status;
   UINT32     InitState;
 
-  // Locate PMIC Wrapper Memory Region
+  // Locate PMIC Wrapper Memory Region (MT6833 pwrap @ 0x10026000)
   Status = LocateMemoryRegionByName ("PMIC Wrapper", &mPmicWrapperRegion);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "Failed to Locate PMIC Wrapper Memory Region! Status = %r\n", Status));
     return Status;
   }
 
-  // Read init state of PMIC Wrapper
+  // Read init state of PMIC Wrapper. LK already brought the wrapper up
+  // (it boots from the same UFS), so INIT_DONE/MUX_SEL reads non-zero; do not
+  // fail hard if it does not, the WACS2 helpers have bounded timeouts.
   InitState = PmicWrapperRead (PmicWrapperInitDone2);
-  if (InitState != 1) {
-    DEBUG ((EFI_D_ERROR, "PMIC Wrapper Not Initialized!\n", Status));
-    Status = EFI_NOT_READY;
-    ASSERT_EFI_ERROR (Status);
+  DEBUG ((EFI_D_ERROR, "PMIC Wrapper init state 0x%x\n", InitState));
+  if (InitState == 0) {
+    DEBUG ((EFI_D_ERROR, "PMIC Wrapper not initialized by bootloader\n"));
   }
 
   // Register PMIC Wrapper Protocol

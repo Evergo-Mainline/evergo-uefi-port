@@ -10,6 +10,7 @@
 #include <Library/FdtLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Guid/Fdt.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
@@ -25,7 +26,7 @@
 #define FB_PAGE_MAP_ADDR    0xA4000100ULL
 #define FB_HANDOFF_MAGIC    0x3130424649464555ULL
 #define FB_PAGE_MAP_MAGIC   0x314D504649465545ULL
-#define FB_WIDTH            1088U
+#define FB_WIDTH            1080U
 #define FB_HEIGHT           2400U
 #define FB_PITCH            4352U
 #define FB_DEPTH            32U
@@ -365,9 +366,24 @@ PublishFramebuffer (
     return;
   }
 
-  Base = Fdt64ToCpu (ReadUnaligned64 (Video));
-  /* evergo LK puts the base in the 4th 32-bit cell of atag,videolfb
-     (cell[0]=0x617c, cell[1]=0, cell[2]=vram, cell[3]=fb_base). */
+  //
+  // evergo LK's atag,videolfb is a raw native little-endian struct, not a
+  // sequence of big-endian FDT integers:
+  //   +0x00 u32 fb_base   = 0x7C610000 (LK "FB base", what the panel scans)
+  //   +0x04 u32 unknown   = 0
+  //   +0x08 u32 lcm_found = 1
+  //   +0x0C u32 step/fps  = 0x1778
+  //   +0x10 u32 vram_size = 0x01DF0000
+  //   +0x14 char lcmname[]
+  // The old code byte-swapped it and fell back to bytes +0x0C -> 0x78170000,
+  // which the panel never scans; UEFI drew into an invisible buffer and the
+  // LK boot logo stayed frozen on screen.
+  //
+  Base = ReadUnaligned32 (Video);
+  if ((Base == 0) || ((Base & 0xFFF) != 0) ||
+      (Base < 0x40000000ULL) || (Base >= 0x240000000ULL)) {
+    Base = Fdt64ToCpu (ReadUnaligned64 (Video));
+  }
   if ((Base == 0) || ((Base & 0xFFF) != 0) ||
       (Base < 0x40000000ULL) || (Base >= 0x240000000ULL)) {
     if (VideoLength >= 16) {
@@ -692,12 +708,12 @@ DrawTestPattern (
   )
 {
   STATIC CONST UINT32  Bars[6] = {
-    0x00FF0000,   /* B,G,R,A little endian: blue  */
-    0x0000FF00,   /* green */
-    0x000000FF,   /* red   */
-    0x00FFFFFF,   /* white */
-    0x0000FFFF,   /* yellow */
-    0x00000000    /* black */
+    0xFFFF0000,   /* B,G,R,A little endian: blue, opaque  */
+    0xFF00FF00,   /* green, opaque */
+    0xFF0000FF,   /* red, opaque   */
+    0xFFFFFFFF,   /* white, opaque */
+    0xFF00FFFF,   /* yellow, opaque */
+    0xFF000000    /* black, opaque */
   };
   FB_RUN_MAP       *Map = (FB_RUN_MAP *)(UINTN)FB_PAGE_MAP_ADDR;
   UINT32            Flags = *(volatile UINT32 *)(
@@ -812,7 +828,8 @@ CamelliaBootMemoryEntry (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  UINT64  Dtb;
+  UINT64      Dtb;
+  EFI_STATUS  Status;
 
   Dtb = *(volatile UINT64 *)(UINTN)DTB_POINTER_ADDR;
   if ((Dtb == 0) || ((Dtb & 3) != 0)) {
@@ -931,6 +948,16 @@ CamelliaBootMemoryEntry (
 
   DEBUG ((DEBUG_ERROR, "CAMBOOT: DTB 0x%lx size 0x%x\n",
           Dtb, FdtTotalSize ((VOID *)(UINTN)Dtb)));
+
+  //
+  // Publish LK's runtime FDT as the EFI device tree configuration table.
+  // The Linux EFI stub picks this up for the arm64 boot FDT; the kernel's
+  // evergo setup_arch reads /memory and /reserved-memory from it before
+  // switching to its embedded mainline DTB (same data as an LK boot).
+  //
+  Status = gBS->InstallConfigurationTable (&gFdtTableGuid, (VOID *)(UINTN)Dtb);
+  DEBUG ((DEBUG_ERROR, "CAMBOOT: FDT config table %r\n", Status));
+
   PublishFramebuffer ((VOID *)(UINTN)Dtb);
   PublishInitrd ((VOID *)(UINTN)Dtb);
   return EFI_SUCCESS;
