@@ -34,7 +34,8 @@ APRIORI DXE {
   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
   INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
-  INF evergoPkg/Drivers/CamelliaUniXNULoaderDxe/CamelliaUniXNULoaderDxe.inf
+  // Let BDS PlatformBootManagerAfterConsole start UniXNU after GOP and
+  // console setup, like the reference Mu-Camellia display path.
   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
 
   INF SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
@@ -43,4 +44,12 @@ APRIORI DXE {
   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
   INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+
+  // These have no DEPEX (UfsPassThru/ScsiBus/ScsiDisk) or only the
+  // auto-generated PCD dependency (MtkUfsHcDxe); schedule them explicitly so
+  // they cannot be stranded behind the dispatcher's arch-protocol gate.
+  INF evergoPkg/Drivers/MtkUfsHcDxe/MtkUfsHcDxe.inf
+  INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf
+  INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+  INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
 }

@@ -1,0 +1,41 @@
+## @file
+# MediaTek MT6833 UFS host controller platform driver for evergo.
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = MtkUfsHcDxe
+  FILE_GUID      = 0A6B12D8-5C41-4A77-9E0C-13F2B8D64A50
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 0.3
+  ENTRY_POINT    = MtkUfsHcInitialize
+
+[Sources]
+  MtkUfsHcDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEdkiiUfsHostControllerProtocolGuid
+  gEdkiiUfsHcPlatformProtocolGuid
+  gEfiDevicePathProtocolGuid
+
+[Depex]
+  TRUE

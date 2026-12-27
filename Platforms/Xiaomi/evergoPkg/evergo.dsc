@@ -92,6 +92,11 @@
   #
   KeypadDeviceLib|evergoPkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
 
+  #
+  # Storage Libraries
+  #
+  UefiScsiLib|MdePkg/Library/UefiScsiLib/UefiScsiLib.inf
+
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 
 [Components]
@@ -123,6 +128,14 @@
   #
   SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
   SiliciumPkg/Drivers/KeypadDeviceDxe/KeypadDeviceDxe.inf
+
+  #
+  # Storage (UFS 2.2, read-only bring-up)
+  #
+  evergoPkg/Drivers/MtkUfsHcDxe/MtkUfsHcDxe.inf
+  MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf
+  MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+  MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
 
 [BuildOptions]
   # evergo Test-D: enable the DXE-phase beacon code in shared Mu files
