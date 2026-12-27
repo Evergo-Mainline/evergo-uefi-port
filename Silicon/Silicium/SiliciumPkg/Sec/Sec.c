@@ -454,7 +454,7 @@ InitializeMemory (VOID)
 #define EVERGO_DTB_POINTER_ADDR  0xA40007F8ULL
 #define EVERGO_DTB_MAGIC         0xD00DFEEDU
 #define EVERGO_DTB_MAX_SIZE      0x00100000U
-#define EVERGO_DTB_WINDOW_SIZE    0x00030000ULL   // MemoryMapLib "Boot DTB" length
+#define EVERGO_DTB_WINDOW_SIZE    0x00080000ULL   // MemoryMapLib "Boot DTB" length
 
 STATIC
 BOOLEAN
