@@ -63,7 +63,7 @@ _CopyLoop:
   dsb   sy
 
 _Entry:
-#if defined(PAYLOAD_BASE) && defined(PAYLOAD_SIZE)
+#if defined(PAYLOAD_BASE) && defined(PAYLOAD_SIZE) && (PAYLOAD_SIZE > 0)
   /* Copy the "XNUP" container that follows the FD image in this boot image
      into the reserved payload window (see XnuLoader.h in BootManagerLib).
      x1 = _Payload (blob base), so the payload starts at _Payload + FD_SIZE. */

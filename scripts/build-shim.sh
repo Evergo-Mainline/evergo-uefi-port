@@ -87,10 +87,14 @@ if [ "$PSIZE" != 0 ]; then
 fi
 
 say "building BootShim (payload window $PSIZE)"
+PAYLOAD_ARGS=
+if [ "$PSIZE" != 0 ]; then
+  PAYLOAD_ARGS="PAYLOAD_BASE=$PAYLOAD_BASE PAYLOAD_SIZE=$PSIZE"
+fi
 ( cd "$TREE/BootShim" && rm -f BootShim.elf BootShim.bin && \
   make CC="$BIN/clang" OBJCOPY="$BIN/llvm-objcopy" \
        REQUIRES_KERNEL_HEADER=$KHEADER FD_BASE=$FD_BASE FD_SIZE=$FD_SIZE \
-       PAYLOAD_BASE=$PAYLOAD_BASE PAYLOAD_SIZE=$PSIZE )
+       $PAYLOAD_ARGS )
 
 SRC="$TREE/BootShim/BootShim.bin"
 [ -f "$SRC" ] || die "BootShim.bin was not produced"
