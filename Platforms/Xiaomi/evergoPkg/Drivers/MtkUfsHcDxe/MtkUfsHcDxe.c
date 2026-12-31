@@ -62,6 +62,39 @@
 #define UFS_TRC_PRELINK           9
 #define UFS_TRC_POST_LINK         10
 #define UFS_TRC_POST_HCE          11
+#define UFS_TRC_HS                12
+
+//
+// UniPro attributes for the HS-G3 Rate B single-lane link that LK already
+// validates on evergo.  The generic UEFI UFS driver only starts the link in
+// its reset (PWM-G1) mode, which makes the 64 MiB Image read take minutes;
+// switching the already trained link back to HS-G3 makes the same read fast.
+//
+#define UFS_PA_ACTIVETXDATALANES  0x1560U
+#define UFS_PA_TXGEAR             0x1568U
+#define UFS_PA_TXTERMINATION      0x1569U
+#define UFS_PA_HSSERIES           0x156AU
+#define UFS_PA_PWRMODE            0x1571U
+#define UFS_PA_ACTIVERXDATALANES  0x1580U
+#define UFS_PA_RXGEAR             0x1583U
+#define UFS_PA_RXTERMINATION      0x1584U
+#define UFS_PA_PWRMODEUSERDATA0   0x15B0U
+#define UFS_PA_PWRMODEUSERDATA1   0x15B1U
+#define UFS_PA_PWRMODEUSERDATA2   0x15B2U
+#define UFS_PA_PWRMODEUSERDATA3   0x15B3U
+#define UFS_PA_PWRMODEUSERDATA4   0x15B4U
+#define UFS_PA_PWRMODEUSERDATA5   0x15B5U
+#define UFS_DME_LOCALFC0TIMEOUT   0xD041U
+#define UFS_DME_LOCALTC0TIMEOUT   0xD042U
+#define UFS_DME_LOCALAFC0TIMEOUT  0xD043U
+#define UFS_HS_GEAR3              3U
+#define UFS_HS_RATE_B             2U
+#define UFS_PA_FAST_MODE          1U
+
+#define UFS_HC_IS_UIC_POWER_MODE  BIT4
+#define UFS_HC_HCS_UPMCRS_MASK    0x00000700U
+#define UFS_HC_HCS_UPMCRS_SHIFT   8U
+#define UFS_PM_PWR_LOCAL          1U
 
 #define UFS_TRC(Id, Phase, Status, A0, A1, A2, A3) \
   TRC (0x0500ULL + (Id), (Phase), (Status), (A0), (A1), (A2), (A3))
@@ -88,6 +121,16 @@ STATIC UINTN                               mPreLinkRuns;
 STATIC BOOLEAN                             mDeviceResetAttempted;
 STATIC UINT64                              mResetAssert;
 STATIC UINT64                              mResetRelease;
+STATIC UINT32                              mHsStep;
+STATIC UINT32                              mHsLastUic;
+STATIC UINT32                              mHsBefore;
+STATIC UINT32                              mHsAfter;
+STATIC UINT32                              mHsHcs;
+STATIC UINT32                              mHsIs;
+
+STATIC CONST EFI_GUID  mEvergoUfsHsGuid = {
+  0x7D8C3E3A, 0x5F4B, 0x4C2D, { 0x9B, 0x3E, 0x17, 0xA1, 0x03, 0x66, 0x5F, 0x21 }
+};
 
 #pragma pack(1)
 STATIC struct {
@@ -619,6 +662,7 @@ UicDme (
   Command.Arg1   = Attr << 16;
   Command.Arg3   = Arg3;
   Status         = Interface->UfsExecUicCommand (Interface, &Command);
+  mHsLastUic     = Command.Arg2;
 
   *Arg2Out = Command.Arg2;
   if (Arg3Out != NULL) {
@@ -630,6 +674,191 @@ UicDme (
   }
 
   if ((Command.Arg2 & 0xFF) != 0) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
+UfsDmeSet (
+  IN EDKII_UFS_HC_DRIVER_INTERFACE  *Interface,
+  IN UINT32                         Attr,
+  IN UINT32                         Value
+  )
+{
+  UINT32 Arg2;
+
+  return UicDme (Interface, 2, Attr, Value, &Arg2, NULL);
+}
+
+STATIC EFI_STATUS
+UfsHsDmeSet (
+  IN EDKII_UFS_HC_DRIVER_INTERFACE  *Interface,
+  IN UINT32                         Attr,
+  IN UINT32                         Value
+  )
+{
+  mHsStep++;
+  return UfsDmeSet (Interface, Attr, Value);
+}
+
+//
+// Switch the UniPro link from the reset PWM-G1 mode to HS-G3 Rate B, one
+// lane.  This mirrors the power-mode sequence used by the MediaTek Linux UFS
+// driver and the values already reported by LK for this board.
+//
+STATIC EFI_STATUS
+UfsSwitchToHsGear3 (
+  IN  EDKII_UFS_HC_DRIVER_INTERFACE  *Interface,
+  OUT UINT32                         *BeforeMode,
+  OUT UINT32                         *AfterMode
+  )
+{
+  EFI_STATUS Status;
+  UINT32     Arg2;
+  UINTN      Index;
+  UINT32     Is;
+
+  mHsStep    = 0;
+  mHsLastUic = MAX_UINT32;
+  mHsBefore  = MAX_UINT32;
+  mHsAfter   = MAX_UINT32;
+  mHsHcs     = MAX_UINT32;
+  mHsIs      = MAX_UINT32;
+  *BeforeMode = MAX_UINT32;
+  *AfterMode  = MAX_UINT32;
+
+  Status = UicDme (Interface, 1, UFS_PA_PWRMODE, 0, &Arg2, BeforeMode);
+  mHsBefore = *BeforeMode;
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Status = UfsHsDmeSet (Interface, UFS_PA_RXGEAR, UFS_HS_GEAR3);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_ACTIVERXDATALANES, 1);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_RXTERMINATION, 1);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_TXGEAR, UFS_HS_GEAR3);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_ACTIVETXDATALANES, 1);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_TXTERMINATION, 1);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_HSSERIES, UFS_HS_RATE_B);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  //
+  // PA_TXHSADAPTTYPE (0x15D4) is an HS-G4+ UniPro attribute and is rejected
+  // with DME result 1 on this controller, so do not set it for HS-G3.
+  //
+
+  //
+  // Use the default UniPro timeout values, matching the MediaTek Linux
+  // driver and generic UFS core.
+  //
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA0, 0x1FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA1, 0xFFFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA2, 0x7FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA3, 0x1FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA4, 0xFFFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_PA_PWRMODEUSERDATA5, 0x7FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_DME_LOCALFC0TIMEOUT, 0x1FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_DME_LOCALTC0TIMEOUT, 0xFFFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = UfsHsDmeSet (Interface, UFS_DME_LOCALAFC0TIMEOUT, 0x7FFFU);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  //
+  // Clear the power-mode-change status latch, then request FAST/FAST (0x11).
+  // UfsExecUicCommands waits for UCCS, but the power mode change itself is
+  // reported separately through IS.UIC_POWER_MODE and HCS.UPMCRS.
+  //
+  MmioWrite32 (HCI_BASE + 0x20, UFS_HC_IS_UIC_POWER_MODE);
+  MemoryFence ();
+  Status = UfsHsDmeSet (
+             Interface,
+             UFS_PA_PWRMODE,
+             (UFS_PA_FAST_MODE << 4) | UFS_PA_FAST_MODE
+             );
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Is = 0;
+  for (Index = 0; Index < 5000; Index++) {
+    Is = MmioRead32 (HCI_BASE + 0x20);
+    if ((Is & UFS_HC_IS_UIC_POWER_MODE) != 0) {
+      break;
+    }
+    MicroSecondDelay (100);
+  }
+
+  mHsIs  = Is;
+  mHsHcs = MmioRead32 (HCI_BASE + 0x30);
+  if ((Is & UFS_HC_IS_UIC_POWER_MODE) == 0) {
+    return EFI_TIMEOUT;
+  }
+
+  //
+  // Acknowledge the power-mode-change latch (W1C) before issuing any further
+  // UIC command.
+  //
+  MmioWrite32 (HCI_BASE + 0x20, UFS_HC_IS_UIC_POWER_MODE);
+  MemoryFence ();
+
+  if (((mHsHcs & UFS_HC_HCS_UPMCRS_MASK) >> UFS_HC_HCS_UPMCRS_SHIFT) != UFS_PM_PWR_LOCAL) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  mHsStep++;
+  Status = UicDme (Interface, 1, UFS_PA_PWRMODE, 0, &Arg2, AfterMode);
+  mHsAfter = *AfterMode;
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if ((*AfterMode & 0xFFU) != ((UFS_PA_FAST_MODE << 4) | UFS_PA_FAST_MODE)) {
     return EFI_DEVICE_ERROR;
   }
 
@@ -975,15 +1204,52 @@ PlatformCallback (
       return Status;
 
     case EdkiiUfsHcPostLinkStartup:
+      Before = MAX_UINT32;
+      After  = MAX_UINT32;
+      Status = UfsSwitchToHsGear3 ((EDKII_UFS_HC_DRIVER_INTERFACE *)Data, &Before, &After);
+      UFS_TRC (
+        UFS_TRC_HS,
+        EFI_ERROR (Status) ? TRC_ERROR : TRC_EXIT,
+        Status,
+        Before,
+        After,
+        mHsHcs,
+        mHsStep
+        );
       UFS_TRC (
         UFS_TRC_POST_LINK,
-        TRC_EXIT,
-        EFI_SUCCESS,
+        EFI_ERROR (Status) ? TRC_ERROR : TRC_EXIT,
+        Status,
         MmioRead32 (HCI_BASE + 0x30),
         MmioRead32 (HCI_BASE + 0x20),
         0,
         0
         );
+      {
+        UINT64 Info[10];
+
+        Info[0] = (UINT64)Status;
+        Info[1] = mHsStep;
+        Info[2] = mHsLastUic;
+        Info[3] = mHsBefore;
+        Info[4] = mHsAfter;
+        Info[5] = mHsHcs;
+        Info[6] = MmioRead32 (HCI_BASE + 0x20);
+        Info[7] = MmioRead32 (HCI_BASE + 0x30);
+        Info[8] = ((mHsHcs & UFS_HC_HCS_UPMCRS_MASK) >> UFS_HC_HCS_UPMCRS_SHIFT);
+        Info[9] = mHsIs;
+        gST->RuntimeServices->SetVariable (
+                                  L"EvergoUfsHs",
+                                  (EFI_GUID *)&mEvergoUfsHsGuid,
+                                  EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
+                                  sizeof (Info),
+                                  Info
+                                  );
+      }
+      //
+      // Keep booting even if the optional speed switch is rejected; the link
+      // stays in its previously trained mode and the ESP can still be read.
+      //
       return EFI_SUCCESS;
 
     default:
