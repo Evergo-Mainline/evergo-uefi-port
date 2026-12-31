@@ -13,9 +13,10 @@
 #                 interrupt handling, generic timer fixes for entering UEFI
 #                 from a running Linux kernel.
 #   EmbeddedPkg   PrePi HOB handling.
-#   MdeModulePkg  DXE/BDS progress beacons, image loading, read-only UFS
-#                 PassThru with the link-ready handshake (platform protocol
-#                 v4), gTimer guard and TOPRGU re-arm in CoreExitBootServices.
+#   MdeModulePkg  DXE/BDS progress beacons, image loading, UFS PassThru with
+#                 controlled A/B misc writes and the link-ready handshake
+#                 (platform protocol v4), gTimer guard and TOPRGU re-arm in
+#                 CoreExitBootServices.
 #   MdePkg        AArch64 asm macros; DxeServicesLib 1 MiB chunked reads.
 #   SecurityPkg   authenticated variable handling.
 #   UefiCpuPkg    AArch64 exception handler rework (no host debugger needed).
@@ -447,7 +448,7 @@ index 07ec590..e5af1cc 100644
      *AttrSize = 0;
      if (Status == EFI_TIMEOUT) {
 diff --git a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
-index 14fc5e6..db59d3b 100644
+index 14fc5e6..a72758e 100644
 --- a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
 +++ b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
 @@ -16,7 +16,7 @@ UFS_PASS_THRU_PRIVATE_DATA  gUfsPassThruTemplate = {
@@ -459,32 +460,42 @@ index 14fc5e6..db59d3b 100644
      sizeof (UINTN)
    },
    {                               // ExtScsiPassThru
-@@ -218,7 +218,23 @@ UfsPassThruPassThru (
+@@ -218,7 +218,33 @@ UfsPassThruPassThru (
      return EFI_INVALID_PARAMETER;
    }
  
 -  Status = UfsExecScsiCmds (Private, UfsLun, Packet, Event);
-+  // Camellia validation is synchronous and read-only. The controller-wide
-+  // UTRCS completion bit must never be shared by concurrent requests.
++  // Camellia validation is synchronous. The controller-wide UTRCS completion
++  // bit must never be shared by concurrent requests. Reads stay read-only;
++  // only the SCSI write commands needed to update the A/B misc metadata are
++  // admitted, and data-in/out lengths must match the command direction.
 +  if ((Packet->Cdb == NULL) || (Packet->CdbLength == 0)) {
 +    return EFI_INVALID_PARAMETER;
 +  }
 +  switch (((UINT8 *)Packet->Cdb)[0]) {
++    case 0x2A:
++    case 0x8A:
++      if ((Packet->DataDirection != EFI_EXT_SCSI_DATA_DIRECTION_WRITE) ||
++          (Packet->InTransferLength != 0) ||
++          (Packet->OutTransferLength == 0)) {
++        return EFI_INVALID_PARAMETER;
++      }
++      break;
 +    case 0x00: case 0x03: case 0x12: case 0x1A: case 0x25:
 +    case 0x28: case 0x5A: case 0x88: case 0x9E: case 0xA0:
++      if ((Packet->OutTransferLength != 0) ||
++          (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_BIDIRECTIONAL)) {
++        return EFI_WRITE_PROTECTED;
++      }
 +      break;
 +    default:
 +      return EFI_WRITE_PROTECTED;
-+  }
-+  if ((Packet->OutTransferLength != 0) ||
-+      (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_BIDIRECTIONAL)) {
-+    return EFI_WRITE_PROTECTED;
 +  }
 +  Status = UfsExecScsiCmds (Private, UfsLun, Packet, NULL);
  
    return Status;
  }
-@@ -788,6 +804,89 @@ UfsFinishDeviceInitialization (
+@@ -788,6 +814,89 @@ UfsFinishDeviceInitialization (
    }
  }
  
@@ -574,7 +585,7 @@ index 14fc5e6..db59d3b 100644
  /**
    Starts a device controller or a bus controller.
  
-@@ -832,6 +931,7 @@ UfsPassThruDriverBindingStart (
+@@ -832,6 +941,7 @@ UfsPassThruDriverBindingStart (
    )
  {
    EFI_STATUS                             Status;
@@ -582,7 +593,7 @@ index 14fc5e6..db59d3b 100644
    EDKII_UFS_HOST_CONTROLLER_PROTOCOL     *UfsHc;
    UFS_PASS_THRU_PRIVATE_DATA             *Private;
    UINTN                                  UfsHcBase;
-@@ -861,7 +961,7 @@ UfsPassThruDriverBindingStart (
+@@ -861,7 +971,7 @@ UfsPassThruDriverBindingStart (
  
    if (EFI_ERROR (Status)) {
      DEBUG ((DEBUG_ERROR, "Open Ufs Host Controller Protocol Error, Status = %r\n", Status));
@@ -591,7 +602,7 @@ index 14fc5e6..db59d3b 100644
    }
  
    //
-@@ -977,31 +1077,23 @@ UfsPassThruDriverBindingStart (
+@@ -977,31 +1087,23 @@ UfsPassThruDriverBindingStart (
           "Failure from platform driver during EdkiiUfsHcPostLinkStartup, Status = %r\n",
           Status)
          );
@@ -627,7 +638,7 @@ index 14fc5e6..db59d3b 100644
        DEBUG ((DEBUG_INFO, "UFS LUN %X is enabled\n", Index));
        Private->Luns.BitMask |= (BIT0 << Index);
      }
-@@ -1046,53 +1138,23 @@ UfsPassThruDriverBindingStart (
+@@ -1046,53 +1148,23 @@ UfsPassThruDriverBindingStart (
      goto Error;
    }
  
@@ -690,7 +701,7 @@ index 14fc5e6..db59d3b 100644
  }
  
  /**
-@@ -1133,10 +1195,6 @@ UfsPassThruDriverBindingStop (
+@@ -1133,10 +1205,6 @@ UfsPassThruDriverBindingStop (
    EFI_STATUS                          Status;
    UFS_PASS_THRU_PRIVATE_DATA          *Private;
    EFI_EXT_SCSI_PASS_THRU_PROTOCOL     *ExtScsiPassThru;
@@ -701,7 +712,7 @@ index 14fc5e6..db59d3b 100644
  
    DEBUG ((DEBUG_INFO, "==UfsPassThru Stop== Controller Controller = %x\n", Controller));
  
-@@ -1154,24 +1212,10 @@ UfsPassThruDriverBindingStop (
+@@ -1154,24 +1222,10 @@ UfsPassThruDriverBindingStop (
    }
  
    Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_THIS (ExtScsiPassThru);
@@ -729,7 +740,7 @@ index 14fc5e6..db59d3b 100644
    }
  
    Status = gBS->UninstallMultipleProtocolInterfaces (
-@@ -1184,48 +1228,10 @@ UfsPassThruDriverBindingStop (
+@@ -1184,48 +1238,10 @@ UfsPassThruDriverBindingStop (
                    );
  
    if (EFI_ERROR (Status)) {
