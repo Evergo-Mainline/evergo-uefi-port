@@ -15,9 +15,10 @@
 #   EmbeddedPkg   PrePi HOB handling.
 #   MdeModulePkg  DXE/BDS progress beacons, image loading, UFS PassThru with
 #                 controlled A/B misc writes and the link-ready handshake
-#                 (platform protocol v4), gTimer guard and TOPRGU re-arm in
-#                 CoreExitBootServices.
-#   MdePkg        AArch64 asm macros; DxeServicesLib 1 MiB chunked reads.
+#                 (platform protocol v4), 2x-scaled GraphicsConsoleDxe console,
+#                 gTimer guard and TOPRGU re-arm in CoreExitBootServices.
+#   MdePkg        AArch64 asm macros; DxeServicesLib 1 MiB chunked reads and
+#                 the EvergoLoadTiming read-time probe.
 #   SecurityPkg   authenticated variable handling.
 #   UefiCpuPkg    AArch64 exception handler rework (no host debugger needed).
 #
@@ -2509,6 +2510,515 @@ index d3c1dff..429a1d0 100644
    PlatformBootManagerUnableToBoot ();
    CpuDeadLoop ();
  }
+diff --git a/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsole.c b/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsole.c
+index 5cf4a1b..bdbe153 100644
+--- a/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsole.c
++++ b/MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsole.c
+@@ -9,6 +9,16 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "GraphicsConsole.h"
+ 
++//
++// Evergo: the phone panel is 1080x2400 and the stock 8x19 HII glyphs are
++// unreadable on it.  Render the built-in narrow font through a 2x
++// nearest-neighbour scale for the whole UEFI text console (boot menu,
++// status messages and error output).
++//
++#define EVERGO_CONSOLE_SCALE  2U
++#define GC_GLYPH_WIDTH        (EFI_GLYPH_WIDTH * EVERGO_CONSOLE_SCALE)
++#define GC_GLYPH_HEIGHT       (EFI_GLYPH_HEIGHT * EVERGO_CONSOLE_SCALE)
++
+ //
+ // Graphics Console Device Private Data template
+ //
+@@ -217,134 +227,48 @@ InitializeGraphicsConsoleTextMode (
+   OUT GRAPHICS_CONSOLE_MODE_DATA  **TextModeData
+   )
+ {
+-  UINTN                       Index;
+-  UINTN                       Count;
+-  GRAPHICS_CONSOLE_MODE_DATA  *ModeBuffer;
+-  GRAPHICS_CONSOLE_MODE_DATA  *NewModeBuffer;
+-  UINTN                       ValidCount;
+-  UINTN                       ValidIndex;
+   UINTN                       MaxColumns;
+   UINTN                       MaxRows;
++  GRAPHICS_CONSOLE_MODE_DATA  *NewModeBuffer;
+ 
+   if ((TextModeCount == NULL) || (TextModeData == NULL)) {
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+-  Count = sizeof (mGraphicsConsoleModeData) / sizeof (GRAPHICS_CONSOLE_MODE_DATA);
+-
+-  //
+-  // Compute the maximum number of text Rows and Columns that this current graphics mode can support.
+-  // To make graphics console work well, MaxColumns and MaxRows should not be zero.
+-  //
+-  MaxColumns = HorizontalResolution / EFI_GLYPH_WIDTH;
+-  MaxRows    = VerticalResolution / EFI_GLYPH_HEIGHT;
+-
+-  //
+-  // According to UEFI spec, all output devices support at least 80x25 text mode.
+-  //
+-  ASSERT ((MaxColumns >= 80) && (MaxRows >= 25));
+-
+-  //
+-  // Add full screen mode to the last entry.
+-  //
+-  mGraphicsConsoleModeData[Count - 1].Columns = MaxColumns;
+-  mGraphicsConsoleModeData[Count - 1].Rows    = MaxRows;
+-
+-  //
+-  // Get defined mode buffer pointer.
+-  //
+-  ModeBuffer = mGraphicsConsoleModeData;
++  MaxColumns = HorizontalResolution / GC_GLYPH_WIDTH;
++  MaxRows    = VerticalResolution / GC_GLYPH_HEIGHT;
++  if ((MaxColumns == 0) || (MaxRows == 0)) {
++    return EFI_UNSUPPORTED;
++  }
+ 
+   //
+-  // Here we make sure that the final mode exposed does not include the duplicated modes,
+-  // and does not include the invalid modes which exceed the max column and row.
+-  // Reserve 2 modes for 80x25, 80x50 of graphics console.
++  // Expose a single full-screen text mode sized for the scaled glyph cell.
++  // The menu application only needs one mode and draws its own borders, so
++  // the non-scalable 80x25/80x50 modes are intentionally not advertised.
+   //
+-  NewModeBuffer = AllocateZeroPool (sizeof (GRAPHICS_CONSOLE_MODE_DATA) * (Count + 2));
++  NewModeBuffer = AllocateZeroPool (sizeof (GRAPHICS_CONSOLE_MODE_DATA));
+   if (NewModeBuffer == NULL) {
+-    ASSERT (NewModeBuffer != NULL);
+     return EFI_OUT_OF_RESOURCES;
+   }
+ 
+-  //
+-  // Mode 0 and mode 1 is for 80x25, 80x50 according to UEFI spec.
+-  //
+-  ValidCount = 0;
+-
+-  NewModeBuffer[ValidCount].Columns       = 80;
+-  NewModeBuffer[ValidCount].Rows          = 25;
+-  NewModeBuffer[ValidCount].GopWidth      = HorizontalResolution;
+-  NewModeBuffer[ValidCount].GopHeight     = VerticalResolution;
+-  NewModeBuffer[ValidCount].GopModeNumber = GopModeNumber;
+-  NewModeBuffer[ValidCount].DeltaX        = (HorizontalResolution - (NewModeBuffer[ValidCount].Columns * EFI_GLYPH_WIDTH)) >> 1;
+-  NewModeBuffer[ValidCount].DeltaY        = (VerticalResolution - (NewModeBuffer[ValidCount].Rows * EFI_GLYPH_HEIGHT)) >> 1;
+-  ValidCount++;
+-
+-  if ((MaxColumns >= 80) && (MaxRows >= 50)) {
+-    NewModeBuffer[ValidCount].Columns = 80;
+-    NewModeBuffer[ValidCount].Rows    = 50;
+-    NewModeBuffer[ValidCount].DeltaX  = (HorizontalResolution - (80 * EFI_GLYPH_WIDTH)) >> 1;
+-    NewModeBuffer[ValidCount].DeltaY  = (VerticalResolution - (50 * EFI_GLYPH_HEIGHT)) >> 1;
+-  }
+-
+-  NewModeBuffer[ValidCount].GopWidth      = HorizontalResolution;
+-  NewModeBuffer[ValidCount].GopHeight     = VerticalResolution;
+-  NewModeBuffer[ValidCount].GopModeNumber = GopModeNumber;
+-  ValidCount++;
+-
+-  //
+-  // Start from mode 2 to put the valid mode other than 80x25 and 80x50 in the output mode buffer.
+-  //
+-  for (Index = 0; Index < Count; Index++) {
+-    if ((ModeBuffer[Index].Columns == 0) || (ModeBuffer[Index].Rows == 0) ||
+-        (ModeBuffer[Index].Columns > MaxColumns) || (ModeBuffer[Index].Rows > MaxRows))
+-    {
+-      //
+-      // Skip the pre-defined mode which is invalid or exceeds the max column and row.
+-      //
+-      continue;
+-    }
+-
+-    for (ValidIndex = 0; ValidIndex < ValidCount; ValidIndex++) {
+-      if ((ModeBuffer[Index].Columns == NewModeBuffer[ValidIndex].Columns) &&
+-          (ModeBuffer[Index].Rows == NewModeBuffer[ValidIndex].Rows))
+-      {
+-        //
+-        // Skip the duplicated mode.
+-        //
+-        break;
+-      }
+-    }
+-
+-    if (ValidIndex == ValidCount) {
+-      NewModeBuffer[ValidCount].Columns       = ModeBuffer[Index].Columns;
+-      NewModeBuffer[ValidCount].Rows          = ModeBuffer[Index].Rows;
+-      NewModeBuffer[ValidCount].GopWidth      = HorizontalResolution;
+-      NewModeBuffer[ValidCount].GopHeight     = VerticalResolution;
+-      NewModeBuffer[ValidCount].GopModeNumber = GopModeNumber;
+-      NewModeBuffer[ValidCount].DeltaX        = (HorizontalResolution - (NewModeBuffer[ValidCount].Columns * EFI_GLYPH_WIDTH)) >> 1;
+-      NewModeBuffer[ValidCount].DeltaY        = (VerticalResolution - (NewModeBuffer[ValidCount].Rows * EFI_GLYPH_HEIGHT)) >> 1;
+-      ValidCount++;
+-    }
+-  }
+-
+-  DEBUG_CODE_BEGIN ();
+-  for (Index = 0; Index < ValidCount; Index++) {
+-    DEBUG ((
+-      DEBUG_INFO,
+-      "Graphics - Mode %d, Column = %d, Row = %d\n",
+-      Index,
+-      NewModeBuffer[Index].Columns,
+-      NewModeBuffer[Index].Rows
+-      ));
+-  }
+-
+-  DEBUG_CODE_END ();
+-
+-  //
+-  // Return valid mode count and mode information buffer.
+-  //
+-  *TextModeCount = ValidCount;
++  NewModeBuffer[0].Columns       = MaxColumns;
++  NewModeBuffer[0].Rows          = MaxRows;
++  NewModeBuffer[0].GopWidth      = HorizontalResolution;
++  NewModeBuffer[0].GopHeight     = VerticalResolution;
++  NewModeBuffer[0].GopModeNumber = GopModeNumber;
++  NewModeBuffer[0].DeltaX        = (HorizontalResolution - (MaxColumns * GC_GLYPH_WIDTH)) >> 1;
++  NewModeBuffer[0].DeltaY        = (VerticalResolution - (MaxRows * GC_GLYPH_HEIGHT)) >> 1;
++
++  DEBUG ((
++    DEBUG_INFO,
++    "Graphics - Mode 0, Column = %d, Row = %d (glyph %dx%d)\n",
++    MaxColumns,
++    MaxRows,
++    GC_GLYPH_WIDTH,
++    GC_GLYPH_HEIGHT
++    ));
++
++  *TextModeCount = 1;
+   *TextModeData  = NewModeBuffer;
+   return EFI_SUCCESS;
+ }
+@@ -551,6 +475,9 @@ GraphicsConsoleControllerDriverStart (
+     }
+   }
+ 
++  if (PreferMode < 0) {
++    PreferMode = 0;
++  }
+   Private->SimpleTextOutput.Mode->Mode = (INT32)PreferMode;
+   DEBUG ((DEBUG_INFO, "Graphics Console Started, Mode: %d\n", PreferMode));
+ 
+@@ -884,8 +811,8 @@ GraphicsConsoleConOutOutputString (
+   MaxRow    = Private->ModeData[Mode].Rows;
+   DeltaX    = (UINTN)Private->ModeData[Mode].DeltaX;
+   DeltaY    = (UINTN)Private->ModeData[Mode].DeltaY;
+-  Width     = MaxColumn * EFI_GLYPH_WIDTH;
+-  Height    = (MaxRow - 1) * EFI_GLYPH_HEIGHT;
++  Width     = MaxColumn * GC_GLYPH_WIDTH;
++  Height    = (MaxRow - 1) * GC_GLYPH_HEIGHT;
+   Delta     = Width * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL);
+ 
+   //
+@@ -943,7 +870,7 @@ GraphicsConsoleConOutOutputString (
+                             NULL,
+                             EfiBltVideoToVideo,
+                             DeltaX,
+-                            DeltaY + EFI_GLYPH_HEIGHT,
++                            DeltaY + GC_GLYPH_HEIGHT,
+                             DeltaX,
+                             DeltaY,
+                             Width,
+@@ -963,7 +890,7 @@ GraphicsConsoleConOutOutputString (
+                             DeltaX,
+                             DeltaY + Height,
+                             Width,
+-                            EFI_GLYPH_HEIGHT,
++                            GC_GLYPH_HEIGHT,
+                             Delta
+                             );
+         }
+@@ -1258,7 +1185,7 @@ GraphicsConsoleConOutSetMode (
+   //
+   // Attempt to allocate a line buffer for the requested mode number
+   //
+-  NewLineBuffer = AllocatePool (sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL) * ModeData->Columns * EFI_GLYPH_WIDTH * EFI_GLYPH_HEIGHT);
++  NewLineBuffer = AllocatePool (sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL) * ModeData->Columns * GC_GLYPH_WIDTH * GC_GLYPH_HEIGHT);
+ 
+   if (NewLineBuffer == NULL) {
+     //
+@@ -1607,78 +1534,96 @@ DrawUnicodeWeightAtCursorN (
+   IN  UINTN                            Count
+   )
+ {
+-  EFI_STATUS             Status;
+-  GRAPHICS_CONSOLE_DEV   *Private;
+-  EFI_IMAGE_OUTPUT       *Blt;
+-  EFI_STRING             String;
+-  EFI_FONT_DISPLAY_INFO  *FontInfo;
+-
+-  Private = GRAPHICS_CONSOLE_CON_OUT_DEV_FROM_THIS (This);
+-  Blt     = (EFI_IMAGE_OUTPUT *)AllocateZeroPool (sizeof (EFI_IMAGE_OUTPUT));
+-  if (Blt == NULL) {
+-    return EFI_OUT_OF_RESOURCES;
++  EFI_STATUS                           Status;
++  GRAPHICS_CONSOLE_DEV                 *Private;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL         *GraphicsOutput;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL        Foreground;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL        Background;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  *Buffer;
++  EFI_NARROW_GLYPH                     *Glyph;
++  UINTN                                Index;
++  UINTN                                GlyphIndex;
++  UINTN                                GlyphCount;
++  UINTN                                X;
++  UINTN                                Y;
++  UINTN                                Dx;
++  UINTN                                Dy;
++  UINTN                                Width;
++  UINTN                                Height;
++  UINTN                                GlyphX;
++  UINTN                                GlyphY;
++
++  if (Count == 0) {
++    return EFI_SUCCESS;
+   }
+ 
+-  Blt->Width  = (UINT16)(Private->ModeData[This->Mode->Mode].GopWidth);
+-  Blt->Height = (UINT16)(Private->ModeData[This->Mode->Mode].GopHeight);
++  Private        = GRAPHICS_CONSOLE_CON_OUT_DEV_FROM_THIS (This);
++  GraphicsOutput = Private->GraphicsOutput;
++  if (GraphicsOutput == NULL) {
++    return EFI_UNSUPPORTED;
++  }
+ 
+-  String = AllocateCopyPool ((Count + 1) * sizeof (CHAR16), UnicodeWeight);
+-  if (String == NULL) {
+-    FreePool (Blt);
++  GetTextColors (This, &Foreground, &Background);
++  Width  = Count * GC_GLYPH_WIDTH;
++  Height = GC_GLYPH_HEIGHT;
++  Buffer = AllocatePool (Width * Height * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION));
++  if (Buffer == NULL) {
+     return EFI_OUT_OF_RESOURCES;
+   }
+ 
+-  //
+-  // Set the end character
+-  //
+-  *(String + Count) = L'\0';
+-
+-  FontInfo = (EFI_FONT_DISPLAY_INFO *)AllocateZeroPool (sizeof (EFI_FONT_DISPLAY_INFO));
+-  if (FontInfo == NULL) {
+-    FreePool (Blt);
+-    FreePool (String);
+-    return EFI_OUT_OF_RESOURCES;
++  for (Index = 0; Index < Width * Height; Index++) {
++    Buffer[Index].Pixel = Background;
+   }
+ 
+-  //
+-  // Get current foreground and background colors.
+-  //
+-  GetTextColors (This, &FontInfo->ForegroundColor, &FontInfo->BackgroundColor);
++  GlyphCount = mNarrowFontSize / sizeof (EFI_NARROW_GLYPH);
++  for (Index = 0; Index < Count; Index++) {
++    Glyph = NULL;
++    for (GlyphIndex = 0; GlyphIndex < GlyphCount; GlyphIndex++) {
++      if (gUsStdNarrowGlyphData[GlyphIndex].UnicodeWeight == UnicodeWeight[Index]) {
++        Glyph = &gUsStdNarrowGlyphData[GlyphIndex];
++        break;
++      }
++    }
+ 
+-  if (Private->GraphicsOutput != NULL) {
+-    //
+-    // If Graphics Output protocol exists, using HII Font protocol to draw.
+-    //
+-    Blt->Image.Screen = Private->GraphicsOutput;
++    if (Glyph == NULL) {
++      continue;
++    }
+ 
+-    Status = mHiiFont->StringToImage (
+-                         mHiiFont,
+-                         EFI_HII_IGNORE_IF_NO_GLYPH | EFI_HII_DIRECT_TO_SCREEN | EFI_HII_IGNORE_LINE_BREAK,
+-                         String,
+-                         FontInfo,
+-                         &Blt,
+-                         This->Mode->CursorColumn * EFI_GLYPH_WIDTH + Private->ModeData[This->Mode->Mode].DeltaX,
+-                         This->Mode->CursorRow * EFI_GLYPH_HEIGHT + Private->ModeData[This->Mode->Mode].DeltaY,
+-                         NULL,
+-                         NULL,
+-                         NULL
+-                         );
+-  } else {
+-    Status = EFI_UNSUPPORTED;
+-  }
++    for (Y = 0; Y < EFI_GLYPH_HEIGHT; Y++) {
++      for (X = 0; X < EFI_GLYPH_WIDTH; X++) {
++        if ((Glyph->GlyphCol1[Y] & (1U << (EFI_GLYPH_WIDTH - X - 1))) == 0) {
++          continue;
++        }
+ 
+-  if (Blt != NULL) {
+-    FreePool (Blt);
+-  }
++        for (Dy = 0; Dy < EVERGO_CONSOLE_SCALE; Dy++) {
++          for (Dx = 0; Dx < EVERGO_CONSOLE_SCALE; Dx++) {
++            UINTN PixelIndex;
+ 
+-  if (String != NULL) {
+-    FreePool (String);
++            PixelIndex = ((Y * EVERGO_CONSOLE_SCALE) + Dy) * Width +
++                         ((Index * GC_GLYPH_WIDTH) + (X * EVERGO_CONSOLE_SCALE) + Dx);
++            Buffer[PixelIndex].Pixel = Foreground;
++          }
++        }
++      }
++    }
+   }
+ 
+-  if (FontInfo != NULL) {
+-    FreePool (FontInfo);
+-  }
++  GlyphX = This->Mode->CursorColumn * GC_GLYPH_WIDTH + Private->ModeData[This->Mode->Mode].DeltaX;
++  GlyphY = This->Mode->CursorRow * GC_GLYPH_HEIGHT + Private->ModeData[This->Mode->Mode].DeltaY;
++  Status = GraphicsOutput->Blt (
++                            GraphicsOutput,
++                            (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)Buffer,
++                            EfiBltBufferToVideo,
++                            0,
++                            0,
++                            GlyphX,
++                            GlyphY,
++                            Width,
++                            Height,
++                            Width * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
++                            );
+ 
++  FreePool (Buffer);
+   return Status;
+ }
+ 
+@@ -1707,9 +1652,14 @@ FlushCursor (
+   EFI_GRAPHICS_OUTPUT_PROTOCOL         *GraphicsOutput;
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  Foreground;
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  Background;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  BltChar[EFI_GLYPH_HEIGHT][EFI_GLYPH_WIDTH];
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION  *Buffer;
++  UINTN                                Width;
++  UINTN                                Height;
+   UINTN                                PosX;
+   UINTN                                PosY;
++  UINTN                                Dx;
++  UINTN                                Dy;
++  UINTN                                Index;
+ 
+   CurrentMode = This->Mode;
+ 
+@@ -1719,58 +1669,67 @@ FlushCursor (
+ 
+   Private        = GRAPHICS_CONSOLE_CON_OUT_DEV_FROM_THIS (This);
+   GraphicsOutput = Private->GraphicsOutput;
++  if (GraphicsOutput == NULL) {
++    return EFI_UNSUPPORTED;
++  }
+ 
+-  //
+-  // In this driver, only narrow character was supported.
+-  //
+-  //
+-  // Blt a character to the screen
+-  //
+-  GlyphX = (CurrentMode->CursorColumn * EFI_GLYPH_WIDTH) + Private->ModeData[CurrentMode->Mode].DeltaX;
+-  GlyphY = (CurrentMode->CursorRow * EFI_GLYPH_HEIGHT) + Private->ModeData[CurrentMode->Mode].DeltaY;
+-  if (GraphicsOutput != NULL) {
+-    GraphicsOutput->Blt (
+-                      GraphicsOutput,
+-                      (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)BltChar,
+-                      EfiBltVideoToBltBuffer,
+-                      GlyphX,
+-                      GlyphY,
+-                      0,
+-                      0,
+-                      EFI_GLYPH_WIDTH,
+-                      EFI_GLYPH_HEIGHT,
+-                      EFI_GLYPH_WIDTH * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
+-                      );
++  Width  = GC_GLYPH_WIDTH;
++  Height = GC_GLYPH_HEIGHT;
++  Buffer = AllocatePool (Width * Height * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL_UNION));
++  if (Buffer == NULL) {
++    return EFI_OUT_OF_RESOURCES;
+   }
+ 
++  GlyphX = (CurrentMode->CursorColumn * GC_GLYPH_WIDTH) + Private->ModeData[CurrentMode->Mode].DeltaX;
++  GlyphY = (CurrentMode->CursorRow * GC_GLYPH_HEIGHT) + Private->ModeData[CurrentMode->Mode].DeltaY;
++  GraphicsOutput->Blt (
++                    GraphicsOutput,
++                    (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)Buffer,
++                    EfiBltVideoToBltBuffer,
++                    GlyphX,
++                    GlyphY,
++                    0,
++                    0,
++                    Width,
++                    Height,
++                    Width * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
++                    );
++
+   GetTextColors (This, &Foreground.Pixel, &Background.Pixel);
+ 
+   //
+-  // Convert Monochrome bitmap of the Glyph to BltBuffer structure
++  // Convert the monochrome cursor bitmap to the scaled BltBuffer.
+   //
+   for (PosY = 0; PosY < EFI_GLYPH_HEIGHT; PosY++) {
+     for (PosX = 0; PosX < EFI_GLYPH_WIDTH; PosX++) {
+-      if ((mCursorGlyph.GlyphCol1[PosY] & (BIT0 << PosX)) != 0) {
+-        BltChar[PosY][EFI_GLYPH_WIDTH - PosX - 1].Raw ^= Foreground.Raw;
++      if ((mCursorGlyph.GlyphCol1[PosY] & (1U << (EFI_GLYPH_WIDTH - PosX - 1))) == 0) {
++        continue;
+       }
+-    }
+-  }
+ 
+-  if (GraphicsOutput != NULL) {
+-    GraphicsOutput->Blt (
+-                      GraphicsOutput,
+-                      (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)BltChar,
+-                      EfiBltBufferToVideo,
+-                      0,
+-                      0,
+-                      GlyphX,
+-                      GlyphY,
+-                      EFI_GLYPH_WIDTH,
+-                      EFI_GLYPH_HEIGHT,
+-                      EFI_GLYPH_WIDTH * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
+-                      );
++      for (Dy = 0; Dy < EVERGO_CONSOLE_SCALE; Dy++) {
++        for (Dx = 0; Dx < EVERGO_CONSOLE_SCALE; Dx++) {
++          Index = ((PosY * EVERGO_CONSOLE_SCALE + Dy) * Width) +
++                  (PosX * EVERGO_CONSOLE_SCALE + Dx);
++          Buffer[Index].Raw ^= Foreground.Raw;
++        }
++      }
++    }
+   }
+ 
++  GraphicsOutput->Blt (
++                    GraphicsOutput,
++                    (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)Buffer,
++                    EfiBltBufferToVideo,
++                    0,
++                    0,
++                    GlyphX,
++                    GlyphY,
++                    Width,
++                    Height,
++                    Width * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)
++                    );
++
++  FreePool (Buffer);
+   return EFI_SUCCESS;
+ }
+ 
 diff --git a/MdePkg/Include/AArch64/AsmMacroLib.h b/MdePkg/Include/AArch64/AsmMacroLib.h
 index ccd8343..439b96b 100644
 --- a/MdePkg/Include/AArch64/AsmMacroLib.h
@@ -2527,10 +3037,29 @@ index ccd8343..439b96b 100644
  #define MOV32(Reg, Val)                             \
    movz      Reg, ((Val) >> 16) & 0xffff, lsl #16  ; \
 diff --git a/MdePkg/Library/DxeServicesLib/DxeServicesLib.c b/MdePkg/Library/DxeServicesLib/DxeServicesLib.c
-index 8f5a15d..3797876 100644
+index 8f5a15d..b1d84cc 100644
 --- a/MdePkg/Library/DxeServicesLib/DxeServicesLib.c
 +++ b/MdePkg/Library/DxeServicesLib/DxeServicesLib.c
-@@ -814,10 +814,35 @@ GetFileBufferByFilePath (
+@@ -15,6 +15,7 @@
+ #include <Library/DevicePathLib.h>
+ #include <Library/UefiLib.h>
+ #include <Library/DxeServicesLib.h>
++#include <Library/TimerLib.h>
+ #include <Protocol/FirmwareVolume2.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/LoadFile2.h>
+@@ -22,6 +23,10 @@
+ #include <Protocol/SimpleFileSystem.h>
+ #include <Guid/FileInfo.h>
+ 
++STATIC CONST EFI_GUID  mEvergoLoadTimingGuid = {
++  0x7D8C3E3A, 0x5F4B, 0x4C2D, { 0x9B, 0x3E, 0x17, 0xA1, 0x03, 0x66, 0x5F, 0x21 }
++};
++
+ /**
+   Identify the device handle from which the Image is loaded from. As this device handle is passed to
+   GetSectionFromFv as the identifier for a Firmware Volume, an EFI_FIRMWARE_VOLUME2_PROTOCOL
+@@ -814,10 +819,55 @@ GetFileBufferByFilePath (
                  Status = EFI_OUT_OF_RESOURCES;
                } else {
                  //
@@ -2545,6 +3074,12 @@ index 8f5a15d..3797876 100644
 +                Status          = EFI_SUCCESS;
 +                {
 +                  UINTN  Done = 0;
++                  UINT64 StartTick;
++                  UINT64 EndTick;
++                  UINT64 Freq;
++                  UINT64 Timing[4];
++
++                  StartTick = GetPerformanceCounter ();
 +
 +                  while (Done < ImageBufferSize) {
 +                    UINTN  Chunk = ImageBufferSize - Done;
@@ -2561,6 +3096,20 @@ index 8f5a15d..3797876 100644
 +                    Done += Chunk;
 +                  }
 +
++                  EndTick = GetPerformanceCounter ();
++                  Freq    = GetPerformanceCounterProperties (NULL, NULL);
++                  Timing[0] = StartTick;
++                  Timing[1] = EndTick;
++                  Timing[2] = Freq;
++                  Timing[3] = Done;
++                  gST->RuntimeServices->SetVariable (
++                                            L"EvergoLoadTiming",
++                                            (EFI_GUID *)&mEvergoLoadTimingGuid,
++                                            EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS | EFI_VARIABLE_NON_VOLATILE,
++                                            sizeof (Timing),
++                                            Timing
++                                            );
++
 +                  if (!EFI_ERROR (Status) && (Done != ImageBufferSize)) {
 +                    Status = EFI_DEVICE_ERROR;
 +                  }
@@ -2568,6 +3117,18 @@ index 8f5a15d..3797876 100644
                }
              }
            }
+diff --git a/MdePkg/Library/DxeServicesLib/DxeServicesLib.inf b/MdePkg/Library/DxeServicesLib/DxeServicesLib.inf
+index b380050..7a6c097 100644
+--- a/MdePkg/Library/DxeServicesLib/DxeServicesLib.inf
++++ b/MdePkg/Library/DxeServicesLib/DxeServicesLib.inf
+@@ -44,6 +44,7 @@
+   DevicePathLib
+   UefiLib
+   UefiBootServicesTableLib
++  TimerLib
+ 
+ [LibraryClasses.X64]
+   HobLib
 diff --git a/SecurityPkg/Library/AuthVariableLib/AuthService.c b/SecurityPkg/Library/AuthVariableLib/AuthService.c
 index d6e9f9f..3bec1ee 100644
 --- a/SecurityPkg/Library/AuthVariableLib/AuthService.c
