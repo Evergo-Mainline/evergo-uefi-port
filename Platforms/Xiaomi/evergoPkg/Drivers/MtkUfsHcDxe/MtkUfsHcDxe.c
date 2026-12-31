@@ -78,6 +78,7 @@ typedef struct {
   UINTN                               Bytes;
   UINTN                               Pages;
   EDKII_UFS_HOST_CONTROLLER_OPERATION Operation;
+  BOOLEAN                             Cached;
 } DMA_MAPPING;
 
 STATIC EDKII_UFS_HOST_CONTROLLER_PROTOCOL  mHc;
@@ -272,8 +273,11 @@ MapDma (
   }
 
   //
-  // A Normal-NC bounce buffer also handles unaligned user buffers and >4G
-  // addresses, with no cache-line sharing or post-DMA writeback hazard.
+  // Use a write-back cached page-aligned bounce buffer and perform explicit
+  // cache maintenance around the DMA.  The old Normal-NC bounce made the CPU
+  // side copy/zero uncached at roughly 1 MB/s; cached pages with clean/
+  // invalidate are fast and still avoid cache-line sharing because the
+  // allocation is whole-page aligned and private to this mapping.
   //
   if (*Bytes > MAX_UINT32 - EFI_PAGE_MASK) {
     return EFI_BAD_BUFFER_SIZE;
@@ -284,11 +288,18 @@ MapDma (
     return EFI_OUT_OF_RESOURCES;
   }
 
-  Map->Pages = EFI_SIZE_TO_PAGES (*Bytes);
-  Status     = AllocateDma (This, AllocateMaxAddress, EfiBootServicesData, Map->Pages, &Map->Bounce, 0);
-  if (EFI_ERROR (Status)) {
-    FreePool (Map);
-    return Status;
+  Map->Pages  = EFI_SIZE_TO_PAGES (*Bytes);
+  Map->Cached = TRUE;
+  {
+    EFI_PHYSICAL_ADDRESS Bounce;
+
+    Bounce = MAX_UINT32;
+    Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Map->Pages, &Bounce);
+    if (EFI_ERROR (Status)) {
+      FreePool (Map);
+      return Status;
+    }
+    Map->Bounce = (VOID *)(UINTN)Bounce;
   }
 
   Map->Host      = Host;
@@ -296,6 +307,11 @@ MapDma (
   Map->Operation = Operation;
   if (Operation == EdkiiUfsHcOperationBusMasterRead) {
     CopyMem (Map->Bounce, Host, *Bytes);
+    WriteBackDataCacheRange (Map->Bounce, *Bytes);
+  } else {
+    // The device will write this buffer; make sure no stale dirty CPU line
+    // can be evicted over the device's data while the DMA is in flight.
+    WriteBackInvalidateDataCacheRange (Map->Bounce, *Bytes);
   }
 
   MemoryFence ();
@@ -320,10 +336,16 @@ UnmapDma (
   Map = Mapping;
   MemoryFence ();
   if (Map->Operation == EdkiiUfsHcOperationBusMasterWrite) {
+    InvalidateDataCacheRange (Map->Bounce, Map->Bytes);
+    MemoryFence ();
     CopyMem (Map->Host, Map->Bounce, Map->Bytes);
   }
 
-  Status = FreeDma (This, Map->Pages, Map->Bounce);
+  if (Map->Cached) {
+    Status = gBS->FreePages ((UINTN)Map->Bounce, Map->Pages);
+  } else {
+    Status = FreeDma (This, Map->Pages, Map->Bounce);
+  }
   if (!EFI_ERROR (Status)) {
     FreePool (Map);
   }
