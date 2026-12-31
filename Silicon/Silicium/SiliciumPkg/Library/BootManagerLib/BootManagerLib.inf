@@ -39,6 +39,7 @@
   DevicePathLib
   UefiBootManagerLib
   PrintLib
+  FdtLib
 
 [Pcd]
   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
@@ -46,6 +47,7 @@
 [Guids]
   gEfiEndOfDxeEventGroupGuid
   gEfiGlobalVariableGuid
+  gFdtTableGuid
 
 [Protocols]
   gEfiFirmwareVolume2ProtocolGuid
