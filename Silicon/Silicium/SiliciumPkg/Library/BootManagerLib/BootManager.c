@@ -880,12 +880,14 @@ PlatformBootManagerAfterConsole ()
   EvergoRegisterAndroidBootOption ();
 
   //
-  // Show the standard UEFI Boot Manager menu (BootManagerMenuApp) instead of
-  // launching UniXNU directly.  The menu lists the Boot#### entries, i.e.
-  // "Evergo Linux" (from the UFS ESP) and "UniXNU" (UniXNUDxe, from the FV);
-  // selecting one runs EfiBootManagerBoot() and returns to the menu when the
-  // payload comes back ("Return to firmware" in UniXNU).  Keys: Volume
-  // Up/Down = move, short Power = Enter, long Power = ESC.
+  // The standard UEFI Boot Manager menu (BootManagerMenuApp) is launched
+  // unconditionally from PlatformBootManagerPriorityBoot() below, so the
+  // user does not have to hold Volume Up during boot.  The menu lists the
+  // Boot#### entries, i.e. "Evergo Linux" (from the UFS ESP),
+  // "Android (Slot A)" and "UniXNU" (UniXNUDxe, from the FV); selecting
+  // one runs EfiBootManagerBoot() and returns to the menu when the payload
+  // comes back ("Return to firmware" in UniXNU).  Keys: Volume Up/Down =
+  // move, short Power = Enter, long Power = ESC.
   //
   // The SEC-armed TOPRGU watchdog (31 s) is only kicked by the DXE/BDS step
   // code, so stop it before the menu can idle; CoreExitBootServices re-arms
@@ -916,17 +918,15 @@ PlatformBootManagerPriorityBoot (IN OUT UINT16 **BootNext)
 {
   EFI_STATUS                   Status;
   EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
-  BOOLEAN                      BootManagerFlag;
 
   // Unregister Key Callback
   UnregisterKeyCallback ();
 
-  // Get Boot Manager Flag
-  BootManagerFlag = EnterBootManager ();
-  if (BootManagerFlag == FALSE) {
-    return;
-  }
-
+  //
+  // Evergo always shows the system selection menu on every boot.  There is
+  // no Volume Up hotkey requirement: PcdPlatformBootTimeOut is 0, so BDS
+  // reaches this function immediately after PlatformBootManagerAfterConsole().
+  //
   // Get Boot Manager Load Option
   Status = MsBootOptionsLibGetBootManagerMenu (&LoadOption, NULL);
   if (EFI_ERROR (Status)) {

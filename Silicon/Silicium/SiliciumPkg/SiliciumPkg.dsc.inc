@@ -86,7 +86,8 @@
   #
   # Boot Manager
   #
-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|3
+  # Evergo shows the boot selection menu immediately without a Vol Up press.
+  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0
   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerMenuFile|{ 0xDC, 0x5B, 0xC2, 0xEE, 0xF2, 0x67, 0x95, 0x4D, 0xB1, 0xD5, 0xF8, 0x1B, 0x20, 0x39, 0xD1, 0x1D }
   gEfiMdeModulePkgTokenSpaceGuid.PcdBootManagerInBootOrder|FALSE
   gEfiMdeModulePkgTokenSpaceGuid.PcdPlatformRecoverySupport|FALSE
@@ -107,6 +108,10 @@
 [PcdsDynamicDefault]
   gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|0
   gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|0
+  # 0/0 lets GraphicsConsoleDxe select the full-screen mode computed for the
+  # scaled 2x glyph cell (1080x2400 -> 67 columns x 63 rows).
+  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn|0
+  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow|0
 
 [PcdsFeatureFlag]
   gEfiMdePkgTokenSpaceGuid.PcdComponentNameDisable|TRUE
