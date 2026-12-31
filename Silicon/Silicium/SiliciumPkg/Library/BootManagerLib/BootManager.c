@@ -122,6 +122,15 @@ STATIC CONST CHAR16  mEvergoLinuxDesc[] = L"Evergo Linux";
 STATIC CONST CHAR16  mEvergoDtbPath[]  = L"\\linux\\evergo.dtb";
 #define EVERGO_DTB_MAX_SIZE  (1024U * 1024U)
 
+//
+// Application published in the firmware volume by EvergoAndroidBoot.inf.
+// Its boot option switches the Android A/B slot to A and resets into LK.
+//
+STATIC CONST EFI_GUID  mEvergoAndroidBootFileGuid = {
+  0x7D8C3E3A, 0x5F4B, 0x4C2D, { 0x9B, 0x3E, 0x17, 0xA1, 0x03, 0x66, 0x5F, 0x21 }
+};
+STATIC CONST CHAR16  mEvergoAndroidDesc[] = L"Android (Slot A)";
+
 STATIC
 VOID *
 EvergoGetBootVar (
@@ -668,6 +677,168 @@ EvergoRegisterLinuxBootOption (
   FreePool (Handles);
 }
 
+STATIC
+EFI_DEVICE_PATH_PROTOCOL *
+EvergoFindFvFile (
+  IN CONST EFI_GUID  *FileGuid
+  )
+{
+  EFI_HANDLE                         *Handles;
+  UINTN                              HandleCount;
+  UINTN                              Index;
+  EFI_FIRMWARE_VOLUME2_PROTOCOL      *Fv;
+  EFI_FV_FILETYPE                    Type;
+  EFI_FV_FILE_ATTRIBUTES             Attributes;
+  UINT32                             AuthStatus;
+  UINTN                              Size;
+  EFI_HANDLE                         FvHandle;
+  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  Node;
+
+  Handles      = NULL;
+  HandleCount  = 0;
+  FvHandle     = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiFirmwareVolume2ProtocolGuid, NULL, &HandleCount, &Handles))) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < HandleCount; Index++) {
+    Fv = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiFirmwareVolume2ProtocolGuid, (VOID **)&Fv)) || (Fv == NULL)) {
+      continue;
+    }
+    if (!EFI_ERROR (Fv->ReadFile (Fv, (EFI_GUID *)FileGuid, NULL, &Size, &Type, &Attributes, &AuthStatus))) {
+      FvHandle = Handles[Index];
+      break;
+    }
+  }
+  FreePool (Handles);
+
+  if ((FvHandle == NULL) || (DevicePathFromHandle (FvHandle) == NULL)) {
+    return NULL;
+  }
+
+  EfiInitializeFwVolDevicepathNode (&Node, (EFI_GUID *)FileGuid);
+  return AppendDevicePathNode (DevicePathFromHandle (FvHandle), (EFI_DEVICE_PATH_PROTOCOL *)&Node);
+}
+
+STATIC
+VOID
+EvergoRegisterAndroidBootOption (
+  VOID
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_DEVICE_PATH_PROTOCOL  *Path;
+  UINT8                     *Option;
+  UINTN                     OptionSize;
+  UINTN                     PathSize;
+  UINT8                     *P;
+  UINT16                    *Order;
+  UINTN                     OrderSize;
+  UINT16                    *NewOrder;
+  UINTN                     OrderIndex;
+  UINTN                     OrderCount;
+  UINTN                     Out;
+  UINT16                    Number;
+  UINT16                    Entry;
+  VOID                      *Existing;
+  UINTN                     ExistingSize;
+  BOOLEAN                   Found;
+  CHAR16                    Name[9];
+
+  Path = EvergoFindFvFile (&mEvergoAndroidBootFileGuid);
+  if (Path == NULL) {
+    DEBUG ((DEBUG_ERROR, "evergo: Android boot application not found in any FV\n"));
+    return;
+  }
+
+  PathSize   = GetDevicePathSize (Path);
+  OptionSize = sizeof (UINT32) + sizeof (UINT16) + sizeof (mEvergoAndroidDesc) + PathSize;
+  Option     = AllocateZeroPool (OptionSize);
+  if (Option == NULL) {
+    FreePool (Path);
+    return;
+  }
+
+  P = Option;
+  WriteUnaligned32 ((UINT32 *)P, LOAD_OPTION_ACTIVE);
+  P += sizeof (UINT32);
+  WriteUnaligned16 ((UINT16 *)P, (UINT16)PathSize);
+  P += sizeof (UINT16);
+  CopyMem (P, mEvergoAndroidDesc, sizeof (mEvergoAndroidDesc));
+  P += sizeof (mEvergoAndroidDesc);
+  CopyMem (P, Path, PathSize);
+  FreePool (Path);
+
+  Order     = EvergoGetBootVar (EFI_BOOT_ORDER_VARIABLE_NAME, &OrderSize);
+  Found     = FALSE;
+  Number    = 0;
+  OrderCount = OrderSize / sizeof (UINT16);
+
+  if (Order != NULL) {
+    for (OrderIndex = 0; OrderIndex < OrderCount; OrderIndex++) {
+      UnicodeSPrint (Name, sizeof (Name), L"Boot%04x", Order[OrderIndex]);
+      Existing = EvergoGetBootVar (Name, &ExistingSize);
+      if (Existing == NULL) {
+        continue;
+      }
+      if ((ExistingSize == OptionSize) && (CompareMem (Existing, Option, OptionSize) == 0)) {
+        Found  = TRUE;
+        Number = Order[OrderIndex];
+        FreePool (Existing);
+        break;
+      }
+      FreePool (Existing);
+    }
+  }
+
+  if (!Found) {
+    for (Number = 0; Number < 0xFFFF; Number++) {
+      UnicodeSPrint (Name, sizeof (Name), L"Boot%04x", Number);
+      Existing = EvergoGetBootVar (Name, &ExistingSize);
+      if (Existing == NULL) {
+        break;
+      }
+      FreePool (Existing);
+    }
+
+    Status = gRT->SetVariable (Name, &gEfiGlobalVariableGuid, EVERGO_OPTION_ATTRIBUTES, OptionSize, Option);
+    DEBUG ((DEBUG_ERROR, "evergo: write %s (%u bytes): %r\n", Name, (UINT32)OptionSize, Status));
+  }
+
+  FreePool (Option);
+
+  //
+  // Keep the first entry (Evergo Linux) as the default and put Android next.
+  //
+  NewOrder = AllocatePool ((OrderCount + 1) * sizeof (UINT16));
+  if (NewOrder != NULL) {
+    Out = 0;
+    if (OrderCount > 0) {
+      NewOrder[Out++] = Order[0];
+      if (Order[0] != Number) {
+        NewOrder[Out++] = Number;
+      }
+      for (OrderIndex = 1; OrderIndex < OrderCount; OrderIndex++) {
+        Entry = Order[OrderIndex];
+        if (Entry != Number) {
+          NewOrder[Out++] = Entry;
+        }
+      }
+    } else {
+      NewOrder[Out++] = Number;
+    }
+
+    Status = gRT->SetVariable (EFI_BOOT_ORDER_VARIABLE_NAME, &gEfiGlobalVariableGuid, EVERGO_OPTION_ATTRIBUTES, Out * sizeof (UINT16), NewOrder);
+    DEBUG ((DEBUG_ERROR, "evergo: Boot%04x added to BootOrder: %r\n", Number, Status));
+    FreePool (NewOrder);
+  }
+
+  if (Order != NULL) {
+    FreePool (Order);
+  }
+}
+
 VOID
 EFIAPI
 PlatformBootManagerAfterConsole ()
@@ -706,6 +877,7 @@ PlatformBootManagerAfterConsole ()
   //
   EfiBootManagerConnectAll ();
   EvergoRegisterLinuxBootOption ();
+  EvergoRegisterAndroidBootOption ();
 
   //
   // Show the standard UEFI Boot Manager menu (BootManagerMenuApp) instead of

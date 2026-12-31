@@ -31,6 +31,7 @@
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
   INF evergoPkg/Drivers/EvergoBootFromRamDiskDxe/EvergoBootFromRamDiskDxe.inf
+  INF evergoPkg/Application/EvergoAndroidBoot/EvergoAndroidBoot.inf
   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   INF UniXNUPkg/Application/UniXNU/UniXNU.inf

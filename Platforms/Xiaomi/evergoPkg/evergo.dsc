@@ -107,6 +107,7 @@
   evergoPkg/Drivers/CamelliaRamDiskDxe/CamelliaRamDiskDxe.inf
   evergoPkg/Drivers/CamelliaUniXNULoaderDxe/CamelliaUniXNULoaderDxe.inf
   evergoPkg/Drivers/EvergoBootFromRamDiskDxe/EvergoBootFromRamDiskDxe.inf
+  evergoPkg/Application/EvergoAndroidBoot/EvergoAndroidBoot.inf
 
   #
   # UniXNU boot manager (2026-11-09 Stage-2 integration): the menu application
