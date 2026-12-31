@@ -125,13 +125,14 @@ gMemoryDescriptor[] = {
   {"ATF Ramdump",        0xBFF80000, 0x00080000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},   // [DT] mblock-8
   {"DPM Reserved",       0xFFE60000, 0x00190000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK},   // [DT] mblock-32
 
-  // ---- High DDR (DPU scanout / GPU / modem) ----
-  // The panel's real scanout buffer is dynamically allocated ABOVE 4 GiB on
-  // this 8 GiB device; observed bases span 0x116ae8000 .. 0x205c98000, so a
-  // narrow window is not enough. SEC and any UEFI blit must be able to
-  // translate the whole high-DDR range, otherwise the write takes an L1
-  // translation fault (ESR 0x96000045) and the FD exception-loops black.
-  {"High DDR Framebuffer", 0x100000000, 0x140000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
+  // ---- High DDR (System RAM above 4 GiB) ----
+  // LK reports 8 GiB of DRAM starting at 0x40000000, so 0x100000000..0x23fffffff
+  // is ordinary RAM (the panel/GPU/modem scanout buffers can live there too).
+  // Keep it mapped in the UEFI page tables, but publish it as EfiLoaderData
+  // rather than EfiReservedMemoryType: GCD marks the allocation HOB range as
+  // allocated so DXE never hands it out, while the Linux EFI memory map treats
+  // EFI_LOADER_DATA with WB capabilities as usable System RAM.
+  {"High DDR RAM",       0x100000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, LdData, WRITE_THROUGH},
 
   // ---- Register Regions ----
   {"GIC Distributor",    0x0C000000, 0x00040000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
