@@ -17,6 +17,133 @@ VOID SecBeaconHook (IN UINTN Step);
 VOID
 BuildMemoryTypeInformationHob ();
 
+//
+// evergo: LK reports the trained DRAM size in /memory of the boot DTB.
+// Linux builds memblock from the UEFI memory map (not the DT /memory node),
+// so the High DDR descriptor below must not extend past the real DRAM end;
+// otherwise a 6 GiB unit hands out page-table pages above its DRAM and faults.
+//
+#define EVERGO_LK_DTB_ADDR   0x47C80000ULL
+#define EVERGO_LK_DTB_MAX    0x00080000U
+#define EVERGO_DRAM_BASE     0x40000000ULL
+#define EVERGO_HIGH_DDR_BASE 0x100000000ULL
+
+STATIC
+UINT32
+EvergoBe32 (
+  IN CONST volatile UINT8  *P
+  )
+{
+  return ((UINT32)P[0] << 24) | ((UINT32)P[1] << 16) |
+         ((UINT32)P[2] << 8) | (UINT32)P[3];
+}
+
+STATIC
+UINT64
+EvergoBe64 (
+  IN CONST volatile UINT8  *P
+  )
+{
+  return ((UINT64)EvergoBe32 (P) << 32) | (UINT64)EvergoBe32 (P + 4);
+}
+
+STATIC
+UINT64
+EvergoLkDramEnd (
+  VOID
+  )
+{
+  CONST volatile UINT8  *Fdt;
+  CONST volatile UINT8  *P;
+  CONST volatile UINT8  *End;
+  CONST volatile CHAR8  *Name;
+  UINT32                Total;
+  UINT32                OffStruct;
+  UINT32                Tag;
+  UINT32                Depth;
+  UINT32                MemDepth;
+  UINT32                NameLen;
+  UINT32                PropLen;
+  UINT64                Base;
+  UINT64                Size;
+
+  Fdt = (CONST volatile UINT8 *)(UINTN)EVERGO_LK_DTB_ADDR;
+  if (EvergoBe32 (Fdt) != 0xd00dfeedU) {
+    return 0;
+  }
+  Total     = EvergoBe32 (Fdt + 4);
+  OffStruct = EvergoBe32 (Fdt + 8);
+  if ((Total < 0x100) || (Total > EVERGO_LK_DTB_MAX) || (OffStruct >= Total)) {
+    return 0;
+  }
+
+  P        = Fdt + OffStruct;
+  End      = Fdt + Total;
+  Depth    = 0;
+  MemDepth = 0;
+  while ((P + 4) <= End) {
+    Tag = EvergoBe32 (P);
+    P  += 4;
+    if (Tag == 1) {
+      Name    = (CONST volatile CHAR8 *)P;
+      NameLen = 0;
+      while (((P + NameLen) < End) && (Name[NameLen] != '\0')) {
+        NameLen++;
+      }
+      if ((P + NameLen) >= End) {
+        break;
+      }
+      Depth++;
+      if ((Depth == 2) && (NameLen >= 6) &&
+          (Name[0] == 'm') && (Name[1] == 'e') && (Name[2] == 'm') &&
+          (Name[3] == 'o') && (Name[4] == 'r') && (Name[5] == 'y') &&
+          ((NameLen == 6) || (Name[6] == '@')))
+      {
+        MemDepth = Depth;
+      }
+      P += (NameLen + 1 + 3) & ~3U;
+      if (P > End) {
+        break;
+      }
+    } else if (Tag == 2) {
+      if ((MemDepth != 0) && (Depth == MemDepth)) {
+        MemDepth = 0;
+      }
+      if (Depth != 0) {
+        Depth--;
+      }
+    } else if (Tag == 3) {
+      if ((P + 8) > End) {
+        break;
+      }
+      PropLen = EvergoBe32 (P);
+      P      += 8;
+      if ((P + PropLen) > End) {
+        break;
+      }
+      if ((MemDepth != 0) && (Depth == MemDepth) && (PropLen == 16)) {
+        Base = EvergoBe64 (P);
+        Size = EvergoBe64 (P + 8);
+        if ((Base == EVERGO_DRAM_BASE) &&
+            (Size >= 0x80000000ULL) && (Size <= (16ULL << 30)) &&
+            (((Base + Size) & 0xFFFULL) == 0))
+        {
+          return Base + Size;
+        }
+      }
+      P += (PropLen + 3U) & ~3U;
+      if (P > End) {
+        break;
+      }
+    } else if (Tag == 4) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return 0;
+}
+
 STATIC
 INTN
 EFIAPI
@@ -124,6 +251,23 @@ MemoryPeim (
   GetMemoryMap (&MemoryDescriptor, &MemoryDescriptorCount);
   SecBeaconHook (0x51);
   DEBUG ((EFI_D_WARN, "MMU map %u\n", MemoryDescriptorCount));
+
+  // Trim the high-DDR window to the DRAM size LK trained for this unit.
+  {
+    UINT64  DramEnd;
+
+    DramEnd = EvergoLkDramEnd ();
+    if (DramEnd > EVERGO_HIGH_DDR_BASE) {
+      for (UINT8 i = 0; i < MemoryDescriptorCount; i++) {
+        if (MemoryDescriptor[i].Address == EVERGO_HIGH_DDR_BASE) {
+          if (DramEnd < (EVERGO_HIGH_DDR_BASE + MemoryDescriptor[i].Length)) {
+            MemoryDescriptor[i].Length = DramEnd - EVERGO_HIGH_DDR_BASE;
+          }
+          break;
+        }
+      }
+    }
+  }
 
   // Validate Memory Map
   ValidateMemoryMap (MemoryDescriptor, MemoryDescriptorCount);
